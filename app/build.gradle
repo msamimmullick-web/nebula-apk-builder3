@@ -3,15 +3,21 @@ plugins {
 }
 
 android {
-    namespace 'com.nebula.javaapp'
+    namespace 'com.samimxaf800'
     compileSdk 35
 
     defaultConfig {
-        applicationId "com.nebula.javaapp"
+        applicationId "com.samimxaf800"
         minSdk 24
         targetSdk 35
         versionCode 1
-        versionName "1.0"
+        versionName "1.0.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
     }
 
     compileOptions {
@@ -21,5 +27,4 @@ android {
 }
 
 dependencies {
-    implementation 'androidx.appcompat:appcompat:1.6.1'
 }
