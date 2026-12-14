@@ -533,6 +533,8 @@ object ProjectScaffolder {
     jobs:
       build-apk:
         runs-on: ubuntu-latest
+        permissions:
+          contents: write
         steps:
           - name: Checkout repository
             uses: actions/checkout@v4
@@ -548,12 +550,24 @@ object ProjectScaffolder {
             run: |
               set -o pipefail
               {
+                SDK_ROOT="${'$'}{ANDROID_HOME:-${'$'}{ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
                 SDK_API="${'$'}{{ inputs.compile_sdk || '$defaultCompileSdk' }}"
-                if [ -n "${'$'}{ANDROID_HOME:-}" ] && [ -x "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
-                  yes | "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-                  if [ ! -d "${'$'}ANDROID_HOME/platforms/android-${'$'}SDK_API" ]; then
+                mkdir -p "${'$'}SDK_ROOT/licenses"
+                grep -q "24333f8a63b6825ea9c5514f83c2829b004d1fee" "${'$'}SDK_ROOT/licenses/android-sdk-license" 2>/dev/null || \
+                  printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" >> "${'$'}SDK_ROOT/licenses/android-sdk-license"
+                SDKMANAGER="${'$'}(command -v sdkmanager || find "${'$'}SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+                if [ -n "${'$'}SDKMANAGER" ]; then
+                  yes | "${'$'}SDKMANAGER" --sdk_root="${'$'}SDK_ROOT" --licenses >/dev/null 2>&1 || true
+                  if [ ! -d "${'$'}SDK_ROOT/platforms/android-${'$'}SDK_API" ]; then
                     echo "Installing missing Android SDK platform android-${'$'}SDK_API..."
-                    "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-${'$'}SDK_API" "build-tools;35.0.0"
+                    "${'$'}SDKMANAGER" --sdk_root="${'$'}SDK_ROOT" "platforms;android-${'$'}SDK_API" "build-tools;35.0.0"
+                  fi
+                fi
+                if [ ! -f debug.keystore ]; then
+                  if [ -f debug.keystore.base64 ]; then
+                    base64 -d debug.keystore.base64 > debug.keystore
+                  else
+                    keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
                   fi
                 fi
               } 2>&1 | tee -a step_prepare.log
@@ -581,6 +595,10 @@ object ProjectScaffolder {
               fi
               STATUS=${'$'}?
               tail -n 120 build.log
+              if [ ${'$'}STATUS -ne 0 ]; then
+                echo "=== FAILURE SUMMARY ==="
+                grep -A 15 -E "FAILURE:|What went wrong:|Execution failed|Could not resolve|Could not find|Could not download|^e: |error:" build.log | head -n 80 || true
+              fi
               exit ${'$'}STATUS
 
           - name: Upload APK Artifact
@@ -589,6 +607,32 @@ object ProjectScaffolder {
               name: nebula-${'$'}{{ inputs.build_type || 'debug' }}-apk
               path: ${'$'}{{ inputs.project_path || '.' }}/app/build/outputs/apk/**/*.apk
               if-no-files-found: error
+
+          - name: Publish APK to GitHub Release
+            working-directory: ${'$'}{{ inputs.project_path || '.' }}
+            env:
+              GH_TOKEN: ${'$'}{{ github.token }}
+            run: |
+              set -o pipefail
+              {
+                shopt -s nullglob
+                VARIANT="${'$'}{{ inputs.build_type || 'debug' }}"
+                APK_FILES=(app/build/outputs/apk/${'$'}VARIANT/*.apk)
+                if [ ${'$'}{#APK_FILES[@]} -eq 0 ]; then
+                  APK_FILES=(app/build/outputs/apk/**/*.apk)
+                fi
+                if [ ${'$'}{#APK_FILES[@]} -gt 0 ]; then
+                  TAG="build-${'$'}{{ github.run_number }}-${'$'}{{ github.run_attempt }}"
+                  if gh release view "${'$'}TAG" >/dev/null 2>&1; then
+                    gh release upload "${'$'}TAG" "${'$'}{APK_FILES[@]}" --clobber
+                  else
+                    gh release create "${'$'}TAG" "${'$'}{APK_FILES[@]}" \
+                      --title "${'$'}{{ inputs.project_name || 'NebulaApp' }} Build #${'$'}{{ github.run_number }}" \
+                      --notes "Automated Android APK build via Nebula Cloud Build." \
+                      --latest
+                  fi
+                fi
+              } 2>&1 | tee -a step_release.log
 
           - name: Annotate Failure Locations
             if: failure()
@@ -601,7 +645,7 @@ object ProjectScaffolder {
 
               cwd = os.getcwd().replace("\\", "/")
               workspace = os.environ.get("GITHUB_WORKSPACE", "").replace("\\", "/").rstrip("/")
-              log_files = [p for p in ("build.log", "step_prepare.log") if os.path.isfile(p)]
+              log_files = [p for p in ("build.log", "step_prepare.log", "step_release.log") if os.path.isfile(p)]
 
               def norm_path(p):
                   p = p.replace("\\", "/").strip()
@@ -630,9 +674,10 @@ object ProjectScaffolder {
                       pass
 
               kotlin_re = re.compile(r"^e:\s*(?:file://)?(.+?\.kts?):(\d+)(?::(\d+))?:?\s*(.+)$")
+              kotlin_paren_re = re.compile(r"^e:\s*(?:file://)?(.+?\.kts?):\s*\((\d+),\s*(\d+)\):?\s*(.+)$")
               java_re = re.compile(r"^(.+?\.java):(\d+)(?::(\d+))?:\s*(?:error|fatal error):\s*(.+)$", re.IGNORECASE)
-              aapt1_re = re.compile(r"^(?:ERROR:\s*)?(.+?\.xml):(\d+)(?::(\d+))?:\s*(?:error|AAPT\d?(?:\s+error)?|fatal error):\s*(.+)$", re.IGNORECASE)
-              aapt2_re = re.compile(r"^(?:AAPT\d?(?:\s+error)?|ERROR|\[Fatal Error\]):\s*(?:error:\s*)?(.+?\.xml):(\d+)(?::(\d+))?:?\s*(.+)$", re.IGNORECASE)
+              aapt1_re = re.compile(r"^(?:ERROR:\s*)?(.+?\.xml):(\d+)(?::(\d+))?(?:-\d+(?::\d+)?)?:\s*(?:error|AAPT\d?(?:\s+error)?|fatal error):\s*(.+)$", re.IGNORECASE)
+              aapt2_re = re.compile(r"^(?:AAPT\d?(?:\s+error)?|ERROR|\[Fatal Error\]):\s*(?:error:\s*)?(.+?\.xml):(\d+)(?::(\d+))?(?:-\d+(?::\d+)?)?:?\s*(.+)$", re.IGNORECASE)
               gradle_file_re = re.compile(r"(?:Build file|Script|file)\s+['\"]([^'\"]+)['\"]\s+line:\s*(\d+)", re.IGNORECASE)
 
               for i, raw in enumerate(lines):
@@ -640,7 +685,7 @@ object ProjectScaffolder {
                   if not s:
                       continue
                   matched = None
-                  m = kotlin_re.match(s)
+                  m = kotlin_re.match(s) or kotlin_paren_re.match(s)
                   if m:
                       matched = (norm_path(m.group(1)), m.group(2), m.group(3) or "1", m.group(4).strip())
                   if not matched:
@@ -671,9 +716,9 @@ object ProjectScaffolder {
               if not emitted:
                   fallback = [
                       ln.strip() for ln in lines
-                      if any(tok in ln for tok in ("FAILURE:", "What went wrong:", "error:", "Exception", "Could not ", "generativelanguage.googleapis.com", "no longer available", "HTTP "))
+                      if any(tok in ln for tok in ("FAILURE:", "What went wrong:", "Execution failed for task", "Caused by:", "error:", "Exception", "Could not ", "Duplicate class", "Manifest merger failed", "generativelanguage.googleapis.com", "no longer available", "HTTP "))
                   ]
-                  summary = " | ".join(fallback[-5:]) if fallback else "Build or workflow step failed. Check complete job logs."
+                  summary = " | ".join(fallback[-6:]) if fallback else "Build or workflow step failed. Check complete job logs."
                   print(f"::error::{escape_msg(summary)}")
               PY
     """.trimIndent()

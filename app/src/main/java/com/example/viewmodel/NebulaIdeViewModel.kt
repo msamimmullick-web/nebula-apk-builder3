@@ -2105,7 +2105,8 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           BuildNotificationHelper.notifyBuildStarted(getApplication(), project.name, buildType)
         }
 
-        // 5. Upload project (including binary PNG launcher icons & assets) to GitHub
+        // 5. Isolate generated cloud project into subfolder when no explicit /tree/<branch>/path is set
+        val cloudSubPath = resolveCloudProjectSubPath(project, ghConfig)
         _uiState.update {
           it.copy(
             buildState =
@@ -2113,7 +2114,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                 isBuilding = true,
                 selectedBuildType = buildType,
                 buildStartedAtMs = startedAtMs,
-                statusBanner = "Uploading ${project.files.size} files to ${ghConfig.repositoryOwner}/${ghConfig.repositoryName}...",
+                statusBanner = "Uploading ${project.files.size} files to ${ghConfig.repositoryOwner}/${ghConfig.repositoryName}/$cloudSubPath...",
                 stages = BuildMonitorStages(uploadStatus = StageState.IN_PROGRESS),
               ),
           )
@@ -2123,6 +2124,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             config = ghConfig,
             files = project.files,
             commitMessage = "Nebula IDE 2.0 ($buildType): ${project.name} v${project.versionName}",
+            subPathOverride = cloudSubPath,
           )
         if (commitRes.isFailure) {
           val msg = commitRes.exceptionOrNull()?.message ?: "Repository upload failed."
@@ -2182,6 +2184,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             projectName = project.name,
             compileSdk = project.compileSdk,
             buildType = buildType,
+            projectPathOverride = cloudSubPath,
           )
         if (dispatchRes.isFailure) {
           val msg = dispatchRes.exceptionOrNull()?.message ?: "Workflow dispatch failed."
@@ -2470,7 +2473,31 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           if (succeeded) "Build succeeded for ${project.name}. APK artifact is ready."
           else "Build failed for ${project.name}. ${parsedErrors.firstOrNull()?.message ?: ""}",
         )
+
+        if (!succeeded && vault.getAllAiProviderKeys().isNotEmpty()) {
+          launchFailureDiagnosisWithAi(silentIfUnavailable = true)
+        }
       }
+  }
+
+  private fun resolveCloudProjectSubPath(
+    project: com.example.project.AndroidProject,
+    ghConfig: com.example.security.GitHubConfig,
+  ): String {
+    val cleanedUri = ghConfig.storageUri.trim().trimEnd('/')
+    val marker = "/tree/${ghConfig.branchName}/"
+    val markerIdx = cleanedUri.indexOf(marker)
+    val explicitSubPath =
+      if (markerIdx >= 0) cleanedUri.substring(markerIdx + marker.length).trim('/') else ""
+    if (explicitSubPath.isNotBlank()) return explicitSubPath
+
+    val slug =
+      project.name
+        .lowercase()
+        .replace(Regex("[^a-z0-9]+"), "_")
+        .trim('_')
+        .ifBlank { "app" }
+    return "nebula_projects/$slug"
   }
 
   fun cancelBuildMonitor() {
@@ -2517,14 +2544,33 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun analyzeFailedBuildWithGeminiBuildModel() {
+    launchFailureDiagnosisWithAi(silentIfUnavailable = false)
+  }
+
+  private fun launchFailureDiagnosisWithAi(silentIfUnavailable: Boolean) {
     val project = _uiState.value.activeProject ?: return
-    val logs = _uiState.value.buildState.latestResult?.buildLogs.orEmpty()
+    val latest = _uiState.value.buildState.latestResult
+    val rawLogs = latest?.buildLogs.orEmpty()
+    val parsed = latest?.parsedErrors.orEmpty()
+    val summaryPrefix =
+      if (parsed.isNotEmpty()) {
+        "PARSED MAIN ERRORS:\n" + BuildLogParser.formatAllErrorsForCopy(parsed) + "\n\n"
+      } else {
+        ""
+      }
+    val logsForAi =
+      (summaryPrefix + rawLogs.takeLast(16000)).ifBlank {
+        "No log archive returned from GitHub Actions."
+      }
+
     viewModelScope.launch {
       val provider = _uiState.value.geminiState.activeProvider
       val key =
         vault.getAiProviderKey(provider) ?: vault.getAllAiProviderKeys().entries.firstOrNull()?.value
       if (key.isNullOrBlank()) {
-        showMessage("Configure an AI API key in AI Studio to use optional AI Error Repair.")
+        if (!silentIfUnavailable) {
+          showMessage("Configure an AI API key in AI Studio to use AI Error Repair.")
+        }
         return@launch
       }
       if (_uiState.value.geminiState.autoDiscoveredModels.isEmpty()) {
@@ -2533,12 +2579,14 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       val candidates = resolveCandidateModelOrder()
       val primaryModelId = candidates.firstOrNull().orEmpty()
       if (primaryModelId.isBlank()) {
-        showMessage("No available AI models in this session. Tap Refresh models in AI Studio.")
+        if (!silentIfUnavailable) {
+          showMessage("No available AI models in this session. Tap Refresh models in AI Studio.")
+        }
         return@launch
       }
 
       _uiState.update {
-        it.copy(buildState = it.buildState.copy(isAnalyzingFailure = true, errorMessage = null))
+        it.copy(buildState = it.buildState.copy(isAnalyzingFailure = true))
       }
       val analysisRes =
         geminiEngine.analyzeBuildFailureWithProvider(
@@ -2547,7 +2595,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           modelId = primaryModelId,
           customBaseUrl = preferences.value.customOpenAiBaseUrl,
           project = project,
-          buildLogs = logs.ifBlank { "No log archive returned from GitHub Actions." },
+          buildLogs = logsForAi,
           fallbackModelIds = candidates.drop(1),
           onModelAttempting = { activeModel ->
             _uiState.update { s ->
@@ -2580,7 +2628,9 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                 ),
             )
           }
-          speakIfVoiceEnabled("Proposed ${res.proposedChanges.size} build fixes. Review before rebuilding.")
+          if (!silentIfUnavailable) {
+            speakIfVoiceEnabled("Proposed ${res.proposedChanges.size} build fixes. Review before rebuilding.")
+          }
         }
         .onFailure { err ->
           _uiState.update { s ->
@@ -2588,7 +2638,12 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               buildState =
                 s.buildState.copy(
                   isAnalyzingFailure = false,
-                  errorMessage = err.message,
+                  pendingBuildFixExplanation =
+                    if (s.buildState.pendingBuildFixExplanation.isBlank()) {
+                      "AI diagnosis unavailable: ${err.message.orEmpty()}"
+                    } else {
+                      s.buildState.pendingBuildFixExplanation
+                    },
                 ),
               geminiState =
                 s.geminiState.copy(

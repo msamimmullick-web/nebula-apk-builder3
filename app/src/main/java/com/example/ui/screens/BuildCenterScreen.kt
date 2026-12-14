@@ -490,21 +490,60 @@ fun BuildCenterScreen(
       }
     }
 
-    // Failure AI Fix Proposals
-    if (buildState.pendingBuildFixes.isNotEmpty()) {
+    // Failure AI Root-Cause Diagnosis & Fix Proposals
+    if (buildState.isAnalyzingFailure || buildState.pendingBuildFixExplanation.isNotBlank() || buildState.pendingBuildFixes.isNotEmpty()) {
       item {
-        GlassSurfaceCard(modifier = Modifier.fillMaxWidth(), accentBorder = glass.secondaryNeon) {
+        GlassSurfaceCard(modifier = Modifier.fillMaxWidth().testTag("ai_build_diagnosis_card"), accentBorder = glass.secondaryNeon) {
           Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Proposed AI Build Repairs", style = MaterialTheme.typography.titleLarge, color = glass.secondaryNeon)
-            Text(buildState.pendingBuildFixExplanation, style = MaterialTheme.typography.bodyMedium, color = glass.textPrimary)
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text =
+                  when {
+                    buildState.isAnalyzingFailure -> "AI Diagnosing Main Build Error..."
+                    buildState.pendingBuildFixes.isNotEmpty() -> "AI Root Cause & Proposed Repairs"
+                    else -> "AI Root Cause Diagnosis"
+                  },
+                style = MaterialTheme.typography.titleLarge,
+                color = glass.secondaryNeon,
+              )
+              if (buildState.isAnalyzingFailure) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = glass.secondaryNeon)
+              }
+            }
+            if (buildState.pendingBuildFixExplanation.isNotBlank()) {
+              Text(
+                text = buildState.pendingBuildFixExplanation,
+                style = MaterialTheme.typography.bodyMedium,
+                color = glass.textPrimary,
+                modifier = Modifier.testTag("ai_build_diagnosis_explanation"),
+              )
+            } else if (buildState.isAnalyzingFailure) {
+              Text(
+                text = "Scanning build logs to pinpoint the main failing error and solution...",
+                style = MaterialTheme.typography.bodyMedium,
+                color = glass.textSecondary,
+              )
+            }
             buildState.pendingBuildFixes.forEach { fix ->
               Text("• ${fix.relativePath}: ${fix.summary}", style = MaterialTheme.typography.labelSmall, color = NeonGreen)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-              Button(onClick = onApproveFixesAndRebuild, modifier = Modifier.testTag("approve_fixes_rebuild_button")) {
-                Text("Approve & Rebuild")
+            if (!buildState.isAnalyzingFailure &&
+              (buildState.pendingBuildFixes.isNotEmpty() || buildState.pendingBuildFixExplanation.isNotBlank())
+            ) {
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (buildState.pendingBuildFixes.isNotEmpty()) {
+                  Button(onClick = onApproveFixesAndRebuild, modifier = Modifier.testTag("approve_fixes_rebuild_button")) {
+                    Text("Approve & Rebuild")
+                  }
+                }
+                OutlinedButton(onClick = onDiscardFixes) {
+                  Text(if (buildState.pendingBuildFixes.isNotEmpty()) "Discard" else "Dismiss")
+                }
               }
-              OutlinedButton(onClick = onDiscardFixes) { Text("Discard") }
             }
           }
         }

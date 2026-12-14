@@ -214,7 +214,24 @@ class GitHubApiClient(
       val existingFile =
         getJson("$apiBaseUrl/repos/$owner/$repo/contents/$wfPath?ref=$cleanBranch", token)
       if (existingFile.isSuccess && !forceUpdate) {
-        return@withContext GitHubValidationResult.Valid("Workflow '$wfPath' already configured.")
+        val rawB64 =
+          existingFile.getOrNull()?.optString("content", "")
+            ?.replace("\n", "")
+            ?.replace("\r", "")
+            ?.trim()
+            .orEmpty()
+        if (rawB64.isBlank()) {
+          return@withContext GitHubValidationResult.Valid("Workflow '$wfPath' already configured.")
+        }
+        val decodedYaml =
+          runCatching { String(Base64.decode(rawB64, Base64.DEFAULT), Charsets.UTF_8) }.getOrDefault("")
+        val hasRequiredFeatures =
+          decodedYaml.contains("Annotate Failure Locations") &&
+            decodedYaml.contains("Publish APK to GitHub Release") &&
+            decodedYaml.contains("project_path")
+        if (hasRequiredFeatures) {
+          return@withContext GitHubValidationResult.Valid("Workflow '$wfPath' already configured.")
+        }
       }
 
       val existingSha = existingFile.getOrNull()?.optString("sha", "")?.takeIf { it.isNotBlank() }
@@ -251,6 +268,7 @@ class GitHubApiClient(
     config: GitHubConfig,
     files: List<ProjectFile>,
     commitMessage: String,
+    subPathOverride: String? = null,
   ): Result<String> =
     withContext(Dispatchers.IO) {
       try {
@@ -258,7 +276,8 @@ class GitHubApiClient(
         val repo = config.repositoryName
         val branch = config.branchName
         val token = config.personalAccessToken
-        val subPathPrefix = extractStorageSubPath(config.storageUri, branch)
+        val subPathPrefix =
+          subPathOverride?.trim('/') ?: extractStorageSubPath(config.storageUri, branch)
 
         val refJson =
           getJson("$apiBaseUrl/repos/$owner/$repo/git/ref/heads/$branch", token)
@@ -270,11 +289,13 @@ class GitHubApiClient(
             .getOrElse { return@withContext Result.failure(it) }
         val baseTreeSha = commitJson.getJSONObject("tree").getString("sha")
 
+        val uploadedRepoPaths = mutableSetOf<String>()
         val treeEntries = JSONArray()
         for (file in files) {
           val cleanPath = file.relativePath.trimStart('/')
           val fullRepoPath =
             if (subPathPrefix.isNotBlank()) "$subPathPrefix/$cleanPath" else cleanPath
+          uploadedRepoPaths.add(fullRepoPath)
           val encodedPayload =
             if (file.isBinary && file.base64Content.isNotBlank()) {
               file.base64Content
@@ -299,6 +320,33 @@ class GitHubApiClient(
               put("sha", blobSha)
             },
           )
+        }
+
+        // Remove stale files from previous builds inside an isolated project subfolder
+        if (subPathPrefix.isNotBlank()) {
+          val existingTree =
+            getJson("$apiBaseUrl/repos/$owner/$repo/git/trees/$baseTreeSha?recursive=1", token)
+              .getOrNull()
+          val existingEntries = existingTree?.optJSONArray("tree")
+          if (existingEntries != null) {
+            val folderPrefix = "$subPathPrefix/"
+            for (i in 0 until existingEntries.length()) {
+              val item = existingEntries.optJSONObject(i) ?: continue
+              if (item.optString("type") == "blob") {
+                val p = item.optString("path", "")
+                if (p.startsWith(folderPrefix) && p !in uploadedRepoPaths) {
+                  treeEntries.put(
+                    JSONObject().apply {
+                      put("path", p)
+                      put("mode", "100644")
+                      put("type", "blob")
+                      put("sha", JSONObject.NULL)
+                    },
+                  )
+                }
+              }
+            }
+          }
         }
 
         val treeBody =
@@ -341,12 +389,15 @@ class GitHubApiClient(
     projectName: String,
     compileSdk: Int = 36,
     buildType: String = "debug",
+    projectPathOverride: String? = null,
   ): Result<Unit> =
     withContext(Dispatchers.IO) {
       val owner = config.repositoryOwner
       val repo = config.repositoryName
       val workflowId = config.workflowIdentifier
-      val subPath = extractStorageSubPath(config.storageUri, config.branchName).ifBlank { "." }
+      val subPath =
+        projectPathOverride?.trim('/')?.ifBlank { "." }
+          ?: extractStorageSubPath(config.storageUri, config.branchName).ifBlank { "." }
       val url = "$apiBaseUrl/repos/$owner/$repo/actions/workflows/$workflowId/dispatches"
 
       val withV2Inputs =
@@ -742,6 +793,7 @@ class GitHubApiClient(
       val wfState =
         when {
           snapshot.status == "completed" && snapshot.conclusion == "success" -> StageState.COMPLETED
+          snapshot.status == "completed" && (snapshot.steps.isNotEmpty() || snapshot.runId > 0L) -> StageState.COMPLETED
           snapshot.status == "completed" -> StageState.FAILED
           snapshot.status == "in_progress" || snapshot.status == "queued" -> StageState.IN_PROGRESS
           else -> StageState.IDLE

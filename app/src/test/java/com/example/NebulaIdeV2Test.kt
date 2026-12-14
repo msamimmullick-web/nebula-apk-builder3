@@ -413,6 +413,20 @@ class NebulaIdeV2Test {
     assertEquals(1, rawFallback.size)
     assertTrue(rawFallback.first().message.contains("Random unexpected crash"))
 
+    // Exit code 1 noise must be suppressed whenever real Gradle/AAPT2 errors exist
+    val realPlusExitCodeLogs =
+      """
+      2026-12-14T18:00:01Z /home/runner/work/repo/app/src/main/AndroidManifest.xml:10:5-20:19: AAPT: error: attribute android:name not found.
+      2026-12-14T18:00:02Z * What went wrong:
+      2026-12-14T18:00:03Z Execution failed for task ':app:processDebugResources'.
+      2026-12-14T18:00:04Z > Android resource linking failed
+      2026-12-14T18:00:05Z ##[error]Process completed with exit code 1.
+      """.trimIndent()
+    val suppressedParsed = BuildLogParser.parseBuildLogs(realPlusExitCodeLogs)
+    assertFalse(suppressedParsed.any { it.message.contains("Process completed with exit code") })
+    assertTrue(suppressedParsed.any { it.filePath == "app/src/main/AndroidManifest.xml" && it.lineNumber == 10 })
+    assertTrue(suppressedParsed.any { it.message.contains("Execution failed for task") || it.message.contains("Android resource linking failed") })
+
     val projectFiles =
       listOf(
         ProjectFile(
@@ -438,4 +452,94 @@ class NebulaIdeV2Test {
     assertEquals(1, match!!.openLine)
     assertEquals(5, match.closeLine)
   }
+
+  @Test
+  fun `github upload and dispatch isolate cloud projects via subpath override and stage mapper distinguishes dispatch vs build failure`() =
+    runBlocking {
+      val uploadedPaths = mutableMapOf<String, Boolean>()
+      var dispatchedProjectPath = ""
+      val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+      server.createContext("/repos/u/r/git/ref/heads/main") { ex ->
+        val b = """{"object":{"sha":"c1"}}""".toByteArray()
+        ex.sendResponseHeaders(200, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/commits/c1") { ex ->
+        val b = """{"tree":{"sha":"t1"}}""".toByteArray()
+        ex.sendResponseHeaders(200, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/blobs") { ex ->
+        val b = """{"sha":"b1"}""".toByteArray()
+        ex.sendResponseHeaders(201, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/trees/t1") { ex ->
+        val b = """{"tree":[{"path":"nebula_projects/demo/old_stale.txt","type":"blob","sha":"s1"}]}""".toByteArray()
+        ex.sendResponseHeaders(200, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/trees") { ex ->
+        val bodyText = ex.requestBody.bufferedReader().readText()
+        val treeArr = org.json.JSONObject(bodyText).getJSONArray("tree")
+        for (i in 0 until treeArr.length()) {
+          val entry = treeArr.getJSONObject(i)
+          uploadedPaths[entry.getString("path")] = entry.isNull("sha")
+        }
+        val b = """{"sha":"t2"}""".toByteArray()
+        ex.sendResponseHeaders(201, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/commits") { ex ->
+        val b = """{"sha":"c2"}""".toByteArray()
+        ex.sendResponseHeaders(201, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/refs/heads/main") { ex ->
+        val b = """{"ref":"refs/heads/main"}""".toByteArray()
+        ex.sendResponseHeaders(200, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/actions/workflows/android-build.yml/dispatches") { ex ->
+        val bodyText = ex.requestBody.bufferedReader().readText()
+        dispatchedProjectPath = org.json.JSONObject(bodyText).getJSONObject("inputs").getString("project_path")
+        ex.sendResponseHeaders(204, -1)
+        ex.close()
+      }
+      server.start()
+
+      try {
+        val gh = GitHubApiClient(apiBaseUrl = "http://127.0.0.1:${server.address.port}")
+        val cfg = GitHubConfig(personalAccessToken = "tok", repositoryOwner = "u", repositoryName = "r", branchName = "main", workflowUri = "android-build.yml")
+        val files = listOf(ProjectFile("settings.gradle", "include ':app'"))
+
+        val commitRes = gh.uploadProjectCommit(cfg, files, "Isolated upload", subPathOverride = "nebula_projects/demo")
+        assertTrue(commitRes.isSuccess)
+        assertEquals(false, uploadedPaths["nebula_projects/demo/settings.gradle"])
+        assertEquals(true, uploadedPaths["nebula_projects/demo/old_stale.txt"])
+
+        val dispatchRes = gh.triggerWorkflowDispatch(cfg, "Demo", 36, "debug", projectPathOverride = "nebula_projects/demo")
+        assertTrue(dispatchRes.isSuccess)
+        assertEquals("nebula_projects/demo", dispatchedProjectPath)
+
+        val failedSnap =
+          com.example.github.GitHubRunSnapshot(
+            runId = 55L,
+            status = "completed",
+            conclusion = "failure",
+            htmlUrl = "https://github.com/u/r/actions/runs/55",
+            steps =
+              listOf(
+                com.example.github.GitHubWorkflowStep("Checkout repository", "completed", "success", 1),
+                com.example.github.GitHubWorkflowStep("Build Debug APK", "completed", "failure", 2),
+              ),
+          )
+        val stages = GitHubApiClient.mapRunSnapshotToMonitorStages(failedSnap, uploadDone = true)
+        assertEquals(com.example.github.StageState.COMPLETED, stages.workflowStatus)
+        assertEquals(com.example.github.StageState.FAILED, stages.apkGeneration)
+        assertEquals(com.example.github.StageState.FAILED, stages.buildCompletion)
+      } finally {
+        server.stop(0)
+      }
+    }
 }

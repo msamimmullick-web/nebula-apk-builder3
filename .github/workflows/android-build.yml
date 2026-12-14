@@ -13,6 +13,14 @@ on:
         description: 'Project root subdirectory inside repository'
         required: false
         default: '.'
+      compile_sdk:
+        description: 'Target/Compile Android SDK API Level'
+        required: false
+        default: ''
+      build_type:
+        description: 'Build Variant (debug or release)'
+        required: false
+        default: 'debug'
 
 jobs:
   build-apk:
@@ -35,6 +43,7 @@ jobs:
           set -o pipefail
           {
             SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            SDK_API="${{ inputs.compile_sdk }}"
             echo "Using SDK_ROOT=$SDK_ROOT"
             mkdir -p "$SDK_ROOT/licenses"
             grep -q "24333f8a63b6825ea9c5514f83c2829b004d1fee" "$SDK_ROOT/licenses/android-sdk-license" 2>/dev/null || \
@@ -43,6 +52,10 @@ jobs:
             if [ -n "$SDKMANAGER" ]; then
               echo "Found sdkmanager: $SDKMANAGER"
               yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+              if [ -n "$SDK_API" ] && [ ! -d "$SDK_ROOT/platforms/android-$SDK_API" ]; then
+                echo "Installing missing Android SDK platform android-$SDK_API..."
+                "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-$SDK_API" "build-tools;35.0.0"
+              fi
             else
               echo "Warning: sdkmanager not found under $SDK_ROOT/cmdline-tools"
             fi
@@ -66,20 +79,35 @@ jobs:
           if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
             chmod +x ./gradlew
             GRADLE_CMD="./gradlew"
+          elif [ -f "$GITHUB_WORKSPACE/gradlew" ] && [ -f "$GITHUB_WORKSPACE/gradle/wrapper/gradle-wrapper.jar" ]; then
+            cp "$GITHUB_WORKSPACE/gradlew" ./gradlew
+            chmod +x ./gradlew
+            mkdir -p gradle/wrapper
+            cp "$GITHUB_WORKSPACE/gradle/wrapper/gradle-wrapper.jar" gradle/wrapper/gradle-wrapper.jar
+            if [ ! -f gradle/wrapper/gradle-wrapper.properties ] && [ -f "$GITHUB_WORKSPACE/gradle/wrapper/gradle-wrapper.properties" ]; then
+              cp "$GITHUB_WORKSPACE/gradle/wrapper/gradle-wrapper.properties" gradle/wrapper/gradle-wrapper.properties
+            fi
+            GRADLE_CMD="./gradlew"
           else
             GRADLE_CMD="gradle"
           fi
-          "$GRADLE_CMD" assembleDebug --no-daemon --console=plain > build.log 2>&1
+          VARIANT="${{ inputs.build_type || 'debug' }}"
+          if [ "$VARIANT" = "release" ]; then
+            GRADLE_TASK="assembleRelease"
+          else
+            GRADLE_TASK="assembleDebug"
+          fi
+          "$GRADLE_CMD" "$GRADLE_TASK" --no-daemon --console=plain > build.log 2>&1
           STATUS=$?
           if [ $STATUS -ne 0 ]; then
             echo "First Gradle attempt failed, retrying once..."
-            "$GRADLE_CMD" assembleDebug --no-daemon --console=plain > build.log 2>&1
+            "$GRADLE_CMD" "$GRADLE_TASK" --no-daemon --console=plain > build.log 2>&1
             STATUS=$?
           fi
           tail -n 120 build.log
           if [ $STATUS -ne 0 ]; then
             echo "=== FAILURE SUMMARY ==="
-            grep -A 15 -E "FAILURE:|What went wrong:|Could not resolve|Could not find|Could not download|^e: |error:" build.log | head -n 60 || true
+            grep -A 15 -E "FAILURE:|What went wrong:|Execution failed|Could not resolve|Could not find|Could not download|^e: |error:" build.log | head -n 60 || true
             exit $STATUS
           fi
 
@@ -87,7 +115,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
-          path: ${{ inputs.project_path || '.' }}/app/build/outputs/apk/debug/*.apk
+          path: ${{ inputs.project_path || '.' }}/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
 
       - name: Publish APK to GitHub Release
@@ -98,9 +126,13 @@ jobs:
           set -o pipefail
           {
             shopt -s nullglob
-            APK_FILES=(app/build/outputs/apk/debug/*.apk)
+            VARIANT="${{ inputs.build_type || 'debug' }}"
+            APK_FILES=(app/build/outputs/apk/$VARIANT/*.apk)
             if [ ${#APK_FILES[@]} -eq 0 ]; then
-              echo "No APK files found in app/build/outputs/apk/debug/"
+              APK_FILES=(app/build/outputs/apk/**/*.apk)
+            fi
+            if [ ${#APK_FILES[@]} -eq 0 ]; then
+              echo "No APK files found in app/build/outputs/apk/"
               exit 1
             fi
             TAG="build-${{ github.run_number }}-${{ github.run_attempt }}"
@@ -154,9 +186,10 @@ jobs:
                   pass
 
           kotlin_re = re.compile(r"^e:\s*(?:file://)?(.+?\.kts?):(\d+)(?::(\d+))?:?\s*(.+)$")
+          kotlin_paren_re = re.compile(r"^e:\s*(?:file://)?(.+?\.kts?):\s*\((\d+),\s*(\d+)\):?\s*(.+)$")
           java_re = re.compile(r"^(.+?\.java):(\d+)(?::(\d+))?:\s*(?:error|fatal error):\s*(.+)$", re.IGNORECASE)
-          aapt1_re = re.compile(r"^(?:ERROR:\s*)?(.+?\.xml):(\d+)(?::(\d+))?:\s*(?:error|AAPT\d?(?:\s+error)?|fatal error):\s*(.+)$", re.IGNORECASE)
-          aapt2_re = re.compile(r"^(?:AAPT\d?(?:\s+error)?|ERROR|\[Fatal Error\]):\s*(?:error:\s*)?(.+?\.xml):(\d+)(?::(\d+))?:?\s*(.+)$", re.IGNORECASE)
+          aapt1_re = re.compile(r"^(?:ERROR:\s*)?(.+?\.xml):(\d+)(?::(\d+))?(?:-\d+(?::\d+)?)?:\s*(?:error|AAPT\d?(?:\s+error)?|fatal error):\s*(.+)$", re.IGNORECASE)
+          aapt2_re = re.compile(r"^(?:AAPT\d?(?:\s+error)?|ERROR|\[Fatal Error\]):\s*(?:error:\s*)?(.+?\.xml):(\d+)(?::(\d+))?(?:-\d+(?::\d+)?)?:?\s*(.+)$", re.IGNORECASE)
           gradle_file_re = re.compile(r"(?:Build file|Script|file)\s+['\"]([^'\"]+)['\"]\s+line:\s*(\d+)", re.IGNORECASE)
 
           for i, raw in enumerate(lines):
@@ -164,7 +197,7 @@ jobs:
               if not s:
                   continue
               matched = None
-              m = kotlin_re.match(s)
+              m = kotlin_re.match(s) or kotlin_paren_re.match(s)
               if m:
                   matched = (norm_path(m.group(1)), m.group(2), m.group(3) or "1", m.group(4).strip())
               if not matched:
@@ -195,8 +228,8 @@ jobs:
           if not emitted:
               fallback = [
                   ln.strip() for ln in lines
-                  if any(tok in ln for tok in ("FAILURE:", "What went wrong:", "error:", "Exception", "No APK files found", "Could not ", "generativelanguage.googleapis.com", "no longer available", "HTTP "))
+                  if any(tok in ln for tok in ("FAILURE:", "What went wrong:", "Execution failed for task", "Caused by:", "error:", "Exception", "No APK files found", "Could not ", "Duplicate class", "Manifest merger failed", "generativelanguage.googleapis.com", "no longer available", "HTTP "))
               ]
-              summary = " | ".join(fallback[-5:]) if fallback else "Build or workflow step failed. Check complete job logs."
+              summary = " | ".join(fallback[-6:]) if fallback else "Build or workflow step failed. Check complete job logs."
               print(f"::error::{escape_msg(summary)}")
           PY

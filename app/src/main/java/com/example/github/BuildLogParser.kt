@@ -9,22 +9,23 @@ object BuildLogParser {
   private val timestampPrefixRegex =
     Regex("""^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+(.*)$""")
 
-  // Kotlin: "e: path/File.kt:42:10 message" or "e: file:///path/File.kt:42:10 message" or "e: path/File.kt:42 message"
+  // Kotlin:
+  // 1) "e: path/File.kt:42:10 message" or "e: file:///path/File.kt:42:10 message"
+  // 2) "e: /path/File.kt: (42, 10): message"
   private val kotlincErrorRegex =
     Regex("""^e:\s*(?:file://)?([^\s:][^:]*(?:/|\\)[^:\n]+\.kts?|[^:\s]+\.kts?):(\d+)(?::(\d+))?:?\s*(.+)$""")
+  private val kotlincParenErrorRegex =
+    Regex("""^e:\s*(?:file://)?(.+?\.kts?):\s*\((\d+),\s*(\d+)\):?\s*(.+)$""")
 
   // Java: "path/File.java:42: error: msg" or "path/File.java:42:10: error: msg"
   private val javacErrorRegex =
     Regex("""^(.+?\.java):(\d+)(?::(\d+))?:\s*(?:error|fatal error):\s*(.+)$""", RegexOption.IGNORE_CASE)
 
-  // AAPT2 / XML:
-  // 1) "path/res/layout/activity_main.xml:12:5: error: ..."
-  // 2) "AAPT: error: /path/file.xml:12:5: ..." or "ERROR: /path/file.xml:12: ..."
-  // 3) "[Fatal Error] file.xml:12:5: ..."
+  // AAPT2 / XML (supports line:col and line:col-endLine:endCol ranges):
   private val aaptXmlLineFirstRegex =
-    Regex("""^(?:ERROR:\s*)?(.+?\.xml):(\d+)(?::(\d+))?:\s*(?:error|AAPT\d?(?:\s+error)?|fatal error):\s*(.+)$""", RegexOption.IGNORE_CASE)
+    Regex("""^(?:ERROR:\s*)?(.+?\.xml):(\d+)(?::(\d+))?(?:-\d+(?::\d+)?)?:\s*(?:(?:AAPT\d?(?:\s+error)?:\s*)?(?:error|fatal error)|AAPT\d?(?:\s+error)?):\s*(.+)$""", RegexOption.IGNORE_CASE)
   private val aaptXmlPrefixedRegex =
-    Regex("""^(?:AAPT\d?(?:\s+error)?|ERROR|\[Fatal Error\]):\s*(?:error:\s*)?(.+?\.xml):(\d+)(?::(\d+))?:?\s*(.+)$""", RegexOption.IGNORE_CASE)
+    Regex("""^(?:AAPT\d?(?:\s+error)?|ERROR|\[Fatal Error\]):\s*(?:error:\s*)?(.+?\.xml):(\d+)(?::(\d+))?(?:-\d+(?::\d+)?)?:?\s*(.+)$""", RegexOption.IGNORE_CASE)
 
   // Gradle single-line / multi-line:
   // "FAILURE: ... file 'path' line: 42" or "Build file '/path/build.gradle.kts' line: 42" or "Script '/path/file.gradle' line: 42"
@@ -56,13 +57,14 @@ object BuildLogParser {
       }
     }
 
-    val lines = rawLogs.lines()
+    val lines = rawLogs.replace("\uFEFF", "").lines()
     val results = mutableListOf<ParsedBuildError>()
+    val genericStepErrors = mutableListOf<ParsedBuildError>()
     val seenKeys = mutableSetOf<String>()
     var currentStage = "Workflow"
 
     for (i in lines.indices) {
-      val rawLine = lines[i]
+      val rawLine = lines[i].trimStart('\uFEFF')
       if (rawLine.startsWith("=== ") && rawLine.endsWith(" ===")) {
         currentStage =
           rawLine
@@ -107,7 +109,7 @@ object BuildLogParser {
         continue
       }
 
-      kotlincErrorRegex.find(line)?.let { m ->
+      (kotlincErrorRegex.find(line) ?: kotlincParenErrorRegex.find(line))?.let { m ->
         val file = normalizePath(m.groupValues[1])
         val ln = m.groupValues[2].toIntOrNull()
         val col = m.groupValues[3].toIntOrNull()
@@ -313,34 +315,119 @@ object BuildLogParser {
         line.startsWith("##[error]") || line.startsWith("::error::") -> {
           val clean =
             line.removePrefix("##[error]").removePrefix("::error::").trim()
-          addUnique(
-            results,
-            seenKeys,
+          val isGenericExitCode =
+            clean.startsWith("Process completed with exit code", ignoreCase = true) ||
+              clean.equals("Build or workflow step failed. Check complete job logs.", ignoreCase = true)
+          val item =
             ParsedBuildError(
-              id = "${results.size + 1}",
+              id = "${results.size + genericStepErrors.size + 1}",
               category = ErrorCategory.GITHUB_ACTIONS,
               title = "Workflow Step Failure",
               message = clean,
               stageName = currentStage,
               timestamp = timestamp,
               fullDetail = contextBlock,
-            ),
-          )
+            )
+          if (isGenericExitCode) {
+            genericStepErrors.add(item)
+          } else {
+            addUnique(results, seenKeys, item)
+          }
         }
-        line.startsWith("> ") &&
-          (line.contains("Execution failed", ignoreCase = true) ||
-            line.contains("A problem occurred", ignoreCase = true)) -> {
+        line.equals("* What went wrong:", ignoreCase = true) -> {
+          val blockLines = mutableListOf<String>()
+          for (k in (i + 1) until minOf(lines.size, i + 12)) {
+            val rawNxt = lines[k]
+            val nxtTs = timestampPrefixRegex.matchEntire(rawNxt)
+            val cleanNxt = (nxtTs?.groupValues?.get(2) ?: rawNxt).trim()
+            if (cleanNxt.startsWith("* Try:") ||
+              cleanNxt.startsWith("* Exception is:") ||
+              cleanNxt.startsWith("=== ") ||
+              cleanNxt.startsWith("##[error]") ||
+              cleanNxt.startsWith("::error") ||
+              cleanNxt.startsWith("BUILD FAILED", ignoreCase = true)
+            ) {
+              break
+            }
+            if (cleanNxt.isNotEmpty()) blockLines.add(cleanNxt)
+          }
+          if (blockLines.isNotEmpty()) {
+            val combinedMsg = blockLines.take(4).joinToString("\n")
+            addUnique(
+              results,
+              seenKeys,
+              ParsedBuildError(
+                id = "${results.size + 1}",
+                category = ErrorCategory.GRADLE,
+                title = "Gradle Build Failure",
+                message = combinedMsg,
+                stageName = currentStage,
+                timestamp = timestamp,
+                fullDetail = lines.subList(i, minOf(lines.size, i + 14)).joinToString("\n"),
+              ),
+            )
+          }
+        }
+        line.startsWith("Execution failed for task", ignoreCase = true) ||
+          line.startsWith("> Execution failed", ignoreCase = true) ||
+          line.startsWith("> A problem occurred", ignoreCase = true) ||
+          line.startsWith("A problem occurred", ignoreCase = true) -> {
+          val clean = line.removePrefix("> ").trim()
+          val detailLines = mutableListOf(clean)
+          for (k in (i + 1) until minOf(lines.size, i + 6)) {
+            val rawNxt = lines[k]
+            val nxtTs = timestampPrefixRegex.matchEntire(rawNxt)
+            val cleanNxt = (nxtTs?.groupValues?.get(2) ?: rawNxt).trim()
+            if (cleanNxt.startsWith("> ")) detailLines.add(cleanNxt)
+            else if (
+              cleanNxt.startsWith("* ") ||
+              cleanNxt.startsWith("##[error]") ||
+              cleanNxt.startsWith("::error") ||
+              cleanNxt.startsWith("BUILD FAILED", ignoreCase = true)
+            ) break
+          }
           addUnique(
             results,
             seenKeys,
             ParsedBuildError(
               id = "${results.size + 1}",
               category = ErrorCategory.GRADLE,
-              title = "Gradle Build Task Failure",
-              message = line.removePrefix("> ").trim(),
+              title = "Gradle Task Failure",
+              message = detailLines.joinToString("\n"),
               stageName = currentStage,
               timestamp = timestamp,
               fullDetail = lines.subList(i, minOf(lines.size, i + 12)).joinToString("\n"),
+            ),
+          )
+        }
+        line.startsWith("Caused by:", ignoreCase = true) -> {
+          addUnique(
+            results,
+            seenKeys,
+            ParsedBuildError(
+              id = "${results.size + 1}",
+              category = ErrorCategory.OTHER,
+              title = "Root Cause Exception",
+              message = line,
+              stageName = currentStage,
+              timestamp = timestamp,
+              fullDetail = lines.subList(i, minOf(lines.size, i + 10)).joinToString("\n"),
+            ),
+          )
+        }
+        line.contains("Duplicate class ", ignoreCase = true) ||
+          line.contains("Manifest merger failed", ignoreCase = true) -> {
+          addUnique(
+            results,
+            seenKeys,
+            ParsedBuildError(
+              id = "${results.size + 1}",
+              category = ErrorCategory.APK_PACKAGING,
+              title = "Manifest / Class Merge Error",
+              message = line.removePrefix("> ").trim(),
+              stageName = currentStage,
+              timestamp = timestamp,
+              fullDetail = contextBlock,
             ),
           )
         }
@@ -349,19 +436,23 @@ object BuildLogParser {
 
     // Never leave a failed build without at least one visible raw error entry.
     if (results.isEmpty()) {
-      val fallbackText =
-        fallbackErrorMessage?.takeIf { it.isNotBlank() }
-          ?: extractRawFailureSummary(rawLogs)
-      results.add(
-        ParsedBuildError(
-          id = "1",
-          category = ErrorCategory.OTHER,
-          title = "Build / Workflow Failure",
-          message = fallbackText,
-          stageName = currentStage,
-          fullDetail = rawLogs.takeLast(6000),
-        ),
-      )
+      if (genericStepErrors.isNotEmpty()) {
+        results.addAll(genericStepErrors.take(3))
+      } else {
+        val fallbackText =
+          fallbackErrorMessage?.takeIf { it.isNotBlank() }
+            ?: extractRawFailureSummary(rawLogs)
+        results.add(
+          ParsedBuildError(
+            id = "1",
+            category = ErrorCategory.OTHER,
+            title = "Build / Workflow Failure",
+            message = fallbackText,
+            stageName = currentStage,
+            fullDetail = rawLogs.takeLast(6000),
+          ),
+        )
+      }
     }
 
     return results
