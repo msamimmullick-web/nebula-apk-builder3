@@ -366,6 +366,17 @@ class NebulaIdeIntegrationTest {
         ex.sendResponseHeaders(200, artifactZip.size.toLong())
         ex.responseBody.use { it.write(artifactZip) }
       }
+      server.createContext("/repos/acme/builder/contents/.github/workflows/android-build.yml") { ex ->
+        if (ex.requestMethod.equals("GET", ignoreCase = true)) {
+          val b = """{"message":"Not Found"}""".toByteArray()
+          ex.sendResponseHeaders(404, b.size.toLong())
+          ex.responseBody.use { it.write(b) }
+        } else {
+          val b = """{"content":{"path":".github/workflows/android-build.yml"}}""".toByteArray()
+          ex.sendResponseHeaders(201, b.size.toLong())
+          ex.responseBody.use { it.write(b) }
+        }
+      }
       server.createContext("/repos/acme/builder") { ex ->
         val b = """{"full_name":"acme/builder","permissions":{"push":true}}""".toByteArray()
         ex.sendResponseHeaders(200, b.size.toLong())
@@ -399,8 +410,22 @@ class NebulaIdeIntegrationTest {
         assertTrue(badTest is GitHubValidationResult.Invalid)
         assertEquals("good_initial_token", vault.getGitHubConfig()?.personalAccessToken)
 
-        // Successful validation + replacement
+        // Owner/repo shorthand parsing
+        val parsedShort = GitHubConfig.parseOwnerAndRepo("acme/builder")
+        assertEquals("acme" to "builder", parsedShort)
+
+        // Successful validation + auto-workflow provisioning + replacement
         assertTrue(ghClient.testTokenConnection("new_good_token") is GitHubValidationResult.Valid)
+        val autoProvision =
+          ghClient.ensureRepoAndWorkflowReady(
+            token = "new_good_token",
+            owner = "acme",
+            repo = "builder",
+            branch = "main",
+            workflowFileName = "android-build.yml",
+            workflowYaml = ProjectScaffolder.generateGitHubActionsWorkflowYaml(),
+          )
+        assertTrue(autoProvision is GitHubValidationResult.Valid)
         assertTrue(ghClient.validateRepository("new_good_token", "acme", "builder", "main") is GitHubValidationResult.Valid)
         assertTrue(ghClient.validateWorkflow("new_good_token", "acme", "builder", "android-build.yml") is GitHubValidationResult.Valid)
 

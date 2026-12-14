@@ -496,7 +496,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   fun updateChangeConfigDraft(transform: (ChangeConfigDraft) -> ChangeConfigDraft) {
     _uiState.update { state ->
       val updated = transform(state.changeConfigDraft)
-      // Auto-parse owner & repo if user enters a GitHub Repository URI
+      // Auto-parse owner & repo if user enters owner/repo shorthand or full GitHub URI
       val parsed =
         if (updated.repositoryUri != state.changeConfigDraft.repositoryUri) {
           GitHubConfig.parseOwnerAndRepo(updated.repositoryUri)
@@ -506,13 +506,12 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       val withParsed =
         if (parsed != null) {
           val resolvedBranch = updated.branchName.ifBlank { "main" }
+          val normalizedRepoUrl = "https://github.com/${parsed.first}/${parsed.second}"
           updated.copy(
             owner = parsed.first,
             repoName = parsed.second,
-            storageUri =
-              updated.storageUri.ifBlank {
-                "${updated.repositoryUri.trimEnd('/')}/tree/$resolvedBranch"
-              },
+            storageUri = "$normalizedRepoUrl/tree/$resolvedBranch",
+            workflowUri = updated.workflowUri.ifBlank { "android-build.yml" },
           )
         } else {
           updated
@@ -674,8 +673,37 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       }
 
       val branch = draft.branchName.trim().ifBlank { "main" }
-      val owner = draft.owner.trim()
-      val repo = draft.repoName.trim()
+      val parsedFallback = GitHubConfig.parseOwnerAndRepo(draft.repositoryUri)
+      val owner = draft.owner.trim().ifBlank { parsedFallback?.first.orEmpty() }
+      val repo = draft.repoName.trim().ifBlank { parsedFallback?.second.orEmpty() }
+      val workflowUri = draft.workflowUri.trim().ifBlank { "android-build.yml" }
+      val workflowFileName = GitHubConfig(workflowUri = workflowUri).workflowIdentifier
+
+      // Auto-provision .github/workflows/android-build.yml (and branch if repo is empty)
+      val autoProvisionRes =
+        githubClient.ensureRepoAndWorkflowReady(
+          token = draft.accessToken,
+          owner = owner,
+          repo = repo,
+          branch = branch,
+          workflowFileName = workflowFileName,
+          workflowYaml = ProjectScaffolder.generateGitHubActionsWorkflowYaml(),
+        )
+      if (autoProvisionRes is GitHubValidationResult.Invalid) {
+        _uiState.update {
+          it.copy(
+            changeConfigDraft =
+              it.changeConfigDraft.copy(
+                isSaving = false,
+                repoValid = false,
+                repoMessage = autoProvisionRes.reason,
+                errorMessage = "Repository setup failed. Previous configuration preserved.",
+              ),
+          )
+        }
+        return@launch
+      }
+
       val repoRes = githubClient.validateRepository(draft.accessToken, owner, repo, branch)
       if (repoRes is GitHubValidationResult.Invalid) {
         _uiState.update {
@@ -692,17 +720,17 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         return@launch
       }
 
+      val normalizedRepoUrl = "https://github.com/$owner/$repo"
       val candidate =
         GitHubConfig(
           personalAccessToken = draft.accessToken.trim(),
-          repositoryUri =
-            draft.repositoryUri.trim().ifBlank { "https://github.com/$owner/$repo" },
+          repositoryUri = normalizedRepoUrl,
           repositoryOwner = owner,
           repositoryName = repo,
           branchName = branch,
           storageUri =
-            draft.storageUri.trim().ifBlank { "https://github.com/$owner/$repo/tree/$branch" },
-          workflowUri = draft.workflowUri.trim(),
+            draft.storageUri.trim().ifBlank { "$normalizedRepoUrl/tree/$branch" },
+          workflowUri = workflowUri,
           source = ConfigSource.USER_CONFIGURED,
           lastValidatedEpochMs = System.currentTimeMillis(),
           tokenRotationRecommended = false,
@@ -737,7 +765,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           changeConfigDraft = ChangeConfigDraft(),
         )
       }
-      showMessage("New GitHub configuration validated & encrypted in Keystore vault")
+      showMessage("GitHub connected & build workflow ready!")
     }
   }
   // endregion

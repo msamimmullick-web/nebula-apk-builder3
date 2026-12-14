@@ -53,14 +53,18 @@ data class GitHubConfig(
 
   companion object {
     /**
-     * Parses owner and repository name from a GitHub URI such as
-     * https://github.com/owner/repo or https://github.com/owner/repo.git
+     * Parses owner and repository name from either a full GitHub URI
+     * (https://github.com/owner/repo) or shorthand (owner/repo).
      */
     fun parseOwnerAndRepo(uri: String): Pair<String, String>? {
       val cleaned = uri.trim().removeSuffix(".git").trimEnd('/')
-      val regex = Regex("""^https?://github\.com/([^/]+)/([^/]+).*$""")
-      val match = regex.matchEntire(cleaned) ?: return null
-      return match.groupValues[1] to match.groupValues[2]
+      val fullUrlRegex = Regex("""^https?://github\.com/([^/\s]+)/([^/\s]+).*$""")
+      fullUrlRegex.matchEntire(cleaned)?.let { match ->
+        return match.groupValues[1] to match.groupValues[2]
+      }
+      val shorthandRegex = Regex("""^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$""")
+      val shortMatch = shorthandRegex.matchEntire(cleaned) ?: return null
+      return shortMatch.groupValues[1] to shortMatch.groupValues[2]
     }
   }
 }

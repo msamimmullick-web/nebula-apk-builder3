@@ -24,7 +24,7 @@ data class ChangeConfigDraft(
   val accessToken: String = "",
   val repositoryUri: String = "",
   val storageUri: String = "",
-  val workflowUri: String = "",
+  val workflowUri: String = "android-build.yml",
   val owner: String = "",
   val repoName: String = "",
   val branchName: String = "main",

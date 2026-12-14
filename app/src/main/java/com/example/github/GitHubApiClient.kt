@@ -110,6 +110,74 @@ class GitHubApiClient(
     }
 
   /**
+   * Automatically creates .github/workflows/<workflowFileName> if missing (and initializes
+   * empty repositories on the target branch) so users only need repo + access token.
+   */
+  suspend fun ensureRepoAndWorkflowReady(
+    token: String,
+    owner: String,
+    repo: String,
+    branch: String,
+    workflowFileName: String,
+    workflowYaml: String,
+  ): GitHubValidationResult =
+    withContext(Dispatchers.IO) {
+      if (owner.isBlank() || repo.isBlank()) {
+        return@withContext GitHubValidationResult.Invalid("Repository owner and name are required.")
+      }
+      val repoCheck =
+        executeGet("$apiBaseUrl/repos/$owner/$repo", token) { _, body ->
+          val json = JSONObject(body)
+          val perms = json.optJSONObject("permissions")
+          val canPush = perms?.optBoolean("push", true) ?: true
+          if (!canPush) {
+            GitHubValidationResult.Invalid("Token lacks push permission for $owner/$repo.")
+          } else {
+            GitHubValidationResult.Valid("Repository accessible")
+          }
+        }
+      if (repoCheck is GitHubValidationResult.Invalid) return@withContext repoCheck
+
+      val cleanBranch = branch.trim().ifBlank { "main" }
+      val cleanWf =
+        workflowFileName.trim().substringAfterLast('/').ifBlank { "android-build.yml" }
+      val wfPath = ".github/workflows/$cleanWf"
+
+      // Check if workflow file already exists on the branch
+      val existingFile =
+        getJson("$apiBaseUrl/repos/$owner/$repo/contents/$wfPath?ref=$cleanBranch", token)
+      if (existingFile.isSuccess) {
+        return@withContext GitHubValidationResult.Valid("Workflow '$wfPath' already configured.")
+      }
+
+      // Check if branch exists; if repo is empty, PUT contents creates the initial commit on branch
+      val branchExists =
+        getJson("$apiBaseUrl/repos/$owner/$repo/branches/$cleanBranch", token).isSuccess
+      val putBody =
+        JSONObject().apply {
+          put("message", "Initialize Nebula IDE Android APK build workflow")
+          put(
+            "content",
+            Base64.encodeToString(workflowYaml.toByteArray(Charsets.UTF_8), Base64.NO_WRAP),
+          )
+          if (branchExists) {
+            put("branch", cleanBranch)
+          }
+        }
+      val putRes = putJson("$apiBaseUrl/repos/$owner/$repo/contents/$wfPath", token, putBody)
+      putRes.fold(
+        onSuccess = {
+          GitHubValidationResult.Valid("Auto-created '$wfPath' on $owner/$repo ($cleanBranch).")
+        },
+        onFailure = { err ->
+          GitHubValidationResult.Invalid(
+            err.message ?: "Failed to create workflow file (ensure token has 'workflow' scope).",
+          )
+        },
+      )
+    }
+
+  /**
    * Uploads all project files to the configured GitHub repository branch in one atomic Git commit
    * via the Git Data API (ref -> commit -> blobs -> tree -> commit -> update ref).
    */
@@ -491,6 +559,20 @@ class GitHubApiClient(
     val req =
       buildAuthorizedRequest(url, token)
         .patch(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .build()
+    httpClient.newCall(req).execute().use { resp ->
+      val body = resp.body?.string().orEmpty()
+      if (!resp.isSuccessful) {
+        return Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+      }
+      return Result.success(if (body.isBlank()) JSONObject() else JSONObject(body))
+    }
+  }
+
+  private fun putJson(url: String, token: String, payload: JSONObject): Result<JSONObject> {
+    val req =
+      buildAuthorizedRequest(url, token)
+        .put(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
         .build()
     httpClient.newCall(req).execute().use { resp ->
       val body = resp.body?.string().orEmpty()

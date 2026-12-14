@@ -385,6 +385,7 @@ fun ChangeConfigurationDialog(
   onCancel: () -> Unit,
 ) {
   var showToken by remember { mutableStateOf(false) }
+  var showAdvanced by remember { mutableStateOf(false) }
 
   AlertDialog(
     onDismissRequest = onCancel,
@@ -395,7 +396,7 @@ fun ChangeConfigurationDialog(
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         Text(
-          "Previous credentials are hidden and preserved if validation fails.",
+          "Quick Setup: Enter your GitHub Token & Repository (owner/repo). Missing workflow YAML is auto-created on save.",
           style = MaterialTheme.typography.labelSmall,
           color = TextSecondary,
         )
@@ -403,6 +404,7 @@ fun ChangeConfigurationDialog(
           value = draft.accessToken,
           onValueChange = { v -> onUpdateDraft { it.copy(accessToken = v) } },
           label = { Text("New GitHub Access Token") },
+          placeholder = { Text("ghp_... or github_pat_...") },
           visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
           trailingIcon = {
             IconButton(onClick = { showToken = !showToken }) {
@@ -418,49 +420,73 @@ fun ChangeConfigurationDialog(
         OutlinedTextField(
           value = draft.repositoryUri,
           onValueChange = { v -> onUpdateDraft { it.copy(repositoryUri = v) } },
-          label = { Text("New Repository URI (https://github.com/owner/repo)") },
+          label = { Text("Repository (owner/repo or URL)") },
+          placeholder = { Text("owner/repo or https://github.com/owner/repo") },
           singleLine = true,
           modifier = Modifier.fillMaxWidth().testTag("new_repo_uri_input"),
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          OutlinedTextField(
-            value = draft.owner,
-            onValueChange = { v -> onUpdateDraft { it.copy(owner = v) } },
-            label = { Text("Repository Owner") },
-            singleLine = true,
-            modifier = Modifier.weight(1f).testTag("new_repo_owner_input"),
-          )
-          OutlinedTextField(
-            value = draft.repoName,
-            onValueChange = { v -> onUpdateDraft { it.copy(repoName = v) } },
-            label = { Text("Repository Name") },
-            singleLine = true,
-            modifier = Modifier.weight(1f).testTag("new_repo_name_input"),
-          )
+
+        if (draft.owner.isNotBlank() && draft.repoName.isNotBlank()) {
+          Surface(
+            color = NeonGreen.copy(alpha = 0.12f),
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(
+              text = "Target: ${draft.owner}/${draft.repoName} • Branch: ${draft.branchName.ifBlank { "main" }} • Workflow: ${draft.workflowUri.ifBlank { "android-build.yml" }}",
+              style = MaterialTheme.typography.labelSmall,
+              color = NeonGreen,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+          }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+        TextButton(
+          onClick = { showAdvanced = !showAdvanced },
+          modifier = Modifier.testTag("toggle_advanced_github_fields"),
+        ) {
+          Text(if (showAdvanced) "Hide Advanced Fields" else "Advanced Fields (Owner, Branch, Storage, Workflow)")
+        }
+
+        if (showAdvanced) {
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+              value = draft.owner,
+              onValueChange = { v -> onUpdateDraft { it.copy(owner = v) } },
+              label = { Text("Repository Owner") },
+              singleLine = true,
+              modifier = Modifier.weight(1f).testTag("new_repo_owner_input"),
+            )
+            OutlinedTextField(
+              value = draft.repoName,
+              onValueChange = { v -> onUpdateDraft { it.copy(repoName = v) } },
+              label = { Text("Repository Name") },
+              singleLine = true,
+              modifier = Modifier.weight(1f).testTag("new_repo_name_input"),
+            )
+          }
           OutlinedTextField(
             value = draft.branchName,
             onValueChange = { v -> onUpdateDraft { it.copy(branchName = v) } },
             label = { Text("Branch Name") },
             singleLine = true,
-            modifier = Modifier.weight(1f).testTag("new_branch_input"),
+            modifier = Modifier.fillMaxWidth().testTag("new_branch_input"),
+          )
+          OutlinedTextField(
+            value = draft.storageUri,
+            onValueChange = { v -> onUpdateDraft { it.copy(storageUri = v) } },
+            label = { Text("New Repository Storage URI") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("new_storage_uri_input"),
+          )
+          OutlinedTextField(
+            value = draft.workflowUri,
+            onValueChange = { v -> onUpdateDraft { it.copy(workflowUri = v) } },
+            label = { Text("New Workflow URI (e.g. android-build.yml)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("new_workflow_uri_input"),
           )
         }
-        OutlinedTextField(
-          value = draft.storageUri,
-          onValueChange = { v -> onUpdateDraft { it.copy(storageUri = v) } },
-          label = { Text("New Repository Storage URI") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth().testTag("new_storage_uri_input"),
-        )
-        OutlinedTextField(
-          value = draft.workflowUri,
-          onValueChange = { v -> onUpdateDraft { it.copy(workflowUri = v) } },
-          label = { Text("New Workflow URI (e.g. android-build.yml)") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth().testTag("new_workflow_uri_input"),
-        )
 
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
           OutlinedButton(
@@ -506,7 +532,7 @@ fun ChangeConfigurationDialog(
         enabled = !draft.isSaving,
         modifier = Modifier.testTag("save_new_config_button"),
       ) {
-        Text(if (draft.isSaving) "Validating..." else "Save New Configuration")
+        Text(if (draft.isSaving) "Setting Up..." else "Save & Auto-Setup")
       }
     },
     dismissButton = {
