@@ -59,11 +59,25 @@ jobs:
       - name: Build Debug APK
         working-directory: ${{ inputs.project_path || '.' }}
         run: |
+          set +e
           if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
             chmod +x ./gradlew
-            ./gradlew assembleDebug --no-daemon --stacktrace
+            GRADLE_CMD="./gradlew"
           else
-            gradle assembleDebug --no-daemon --stacktrace
+            GRADLE_CMD="gradle"
+          fi
+          "$GRADLE_CMD" assembleDebug --no-daemon --console=plain > build.log 2>&1
+          STATUS=$?
+          if [ $STATUS -ne 0 ]; then
+            echo "First Gradle attempt failed, retrying once..."
+            "$GRADLE_CMD" assembleDebug --no-daemon --console=plain > build.log 2>&1
+            STATUS=$?
+          fi
+          tail -n 100 build.log
+          if [ $STATUS -ne 0 ]; then
+            echo "=== FAILURE SUMMARY ==="
+            grep -A 15 -E "FAILURE:|What went wrong:|Could not resolve|Could not find|Could not download" build.log | head -n 45 || true
+            exit $STATUS
           fi
 
       - name: Upload APK Artifact
