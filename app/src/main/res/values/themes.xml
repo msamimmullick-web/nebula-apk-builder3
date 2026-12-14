@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.NebulaIDE" parent="android:Theme.DeviceDefault.NoActionBar" />
+    <style name="Theme.NebulaApp" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#0A0F1D</item>
+        <item name="android:navigationBarColor">#0A0F1D</item>
+    </style>
 </resources>

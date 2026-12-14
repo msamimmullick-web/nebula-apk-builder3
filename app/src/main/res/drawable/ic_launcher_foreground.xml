@@ -1,8 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/ic_nebula_foreground"
-        android:gravity="center" />
-</layer-list>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#00FF9D"
+        android:pathData="M42,32L24,54L42,76L48,70L34,54L48,38Z" />
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M66,32L84,54L66,76L60,70L74,54L60,38Z" />
+</vector>
