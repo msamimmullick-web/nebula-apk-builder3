@@ -1,0 +1,6 @@
+{
+  "name": "Nebula IDE",
+  "description": "Futuristic AI Android IDE for Java development with Keystore-encrypted GitHub Actions cloud APK building and Gemini model management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

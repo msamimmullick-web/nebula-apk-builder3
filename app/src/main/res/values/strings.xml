@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">Nebula IDE</string>
+    <string name="tagline">AI-Powered Java Android IDE &amp; Cloud APK Studio</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_projects">Projects</string>
+    <string name="nav_build">Build</string>
+    <string name="nav_ai">AI Engine</string>
+    <string name="nav_settings">Settings</string>
+    <string name="change_configuration">CHANGE CONFIGURATION</string>
+    <string name="run_and_build_apk">RUN &amp; BUILD APK</string>
+    <string name="build_successful">BUILD SUCCESSFUL</string>
+    <string name="download_apk">Download APK</string>
+    <string name="copy_download_link">Copy Download Link</string>
+    <string name="build_logs">Build Logs</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_configured">Configured</string>
+    <string name="status_securely_stored">Securely Stored</string>
+    <string name="status_not_configured">Not Configured</string>
+</resources>
