@@ -415,8 +415,11 @@ object ProjectScaffolder {
               java-version: '17'
               distribution: 'temurin'
 
-          - name: Setup Android SDK
-            uses: android-actions/setup-android@v3
+          - name: Prepare Android SDK Licenses
+            run: |
+              if [ -n "${'$'}{ANDROID_HOME:-}" ] && [ -x "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+                yes | "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+              fi
 
           - name: Setup Gradle
             uses: gradle/actions/setup-gradle@v4
@@ -424,14 +427,14 @@ object ProjectScaffolder {
               gradle-version: '8.9'
 
           - name: Build Debug APK
-            working-directory: ${'$'}{{ inputs.project_path }}
+            working-directory: ${'$'}{{ inputs.project_path || '.' }}
             run: gradle assembleDebug --no-daemon --stacktrace
 
           - name: Upload APK Artifact
             uses: actions/upload-artifact@v4
             with:
               name: app-debug-apk
-              path: ${'$'}{{ inputs.project_path }}/app/build/outputs/apk/debug/*.apk
+              path: ${'$'}{{ inputs.project_path || '.' }}/app/build/outputs/apk/debug/*.apk
               if-no-files-found: error
     """.trimIndent()
 
