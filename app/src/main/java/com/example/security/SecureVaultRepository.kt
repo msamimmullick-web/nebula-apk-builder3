@@ -9,9 +9,42 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+enum class AiProviderKind(val label: String) {
+  GOOGLE_GEMINI("Google Gemini"),
+  OPENROUTER("OpenRouter"),
+  OPENAI_COMPATIBLE("OpenAI-Compatible"),
+  ;
+
+  companion object {
+    fun detectFromKey(apiKey: String): AiProviderKind {
+      val trimmed = apiKey.trim()
+      return when {
+        trimmed.startsWith("AIza") -> GOOGLE_GEMINI
+        trimmed.startsWith("sk-or-") -> OPENROUTER
+        else -> OPENAI_COMPATIBLE
+      }
+    }
+  }
+}
+
+data class ReleaseSigningConfig(
+  val keystoreBase64: String = "",
+  val storePassword: String = "",
+  val keyAlias: String = "",
+  val keyPassword: String = "",
+) {
+  val isComplete: Boolean
+    get() =
+      keystoreBase64.isNotBlank() &&
+        storePassword.isNotBlank() &&
+        keyAlias.isNotBlank() &&
+        keyPassword.isNotBlank()
+}
+
 /**
- * Encrypted vault backed by Android Keystore AES-GCM for GitHub credentials and Gemini API key.
- * Plaintext secrets are never stored on disk, never logged, and never exposed in normal Settings.
+ * Encrypted vault backed by Android Keystore AES-GCM for GitHub credentials,
+ * multi-provider AI API keys, and optional release keystore signing credentials.
+ * Plaintext secrets are never stored on disk, never logged, and never exposed in Settings.
  */
 class SecureVaultRepository(
   private val context: Context,
@@ -27,6 +60,12 @@ class SecureVaultRepository(
   private val _hasGeminiKey = MutableStateFlow(false)
   val hasGeminiKey: StateFlow<Boolean> = _hasGeminiKey.asStateFlow()
 
+  private val _configuredAiProviders = MutableStateFlow<Set<AiProviderKind>>(emptySet())
+  val configuredAiProviders: StateFlow<Set<AiProviderKind>> = _configuredAiProviders.asStateFlow()
+
+  private val _hasReleaseSigning = MutableStateFlow(false)
+  val hasReleaseSigning: StateFlow<Boolean> = _hasReleaseSigning.asStateFlow()
+
   private val _discoveryNotice = MutableStateFlow<String?>(null)
   val discoveryNotice: StateFlow<String?> = _discoveryNotice.asStateFlow()
 
@@ -37,14 +76,23 @@ class SecureVaultRepository(
   fun refreshStatusFlags() {
     val ghConfig = loadGitHubConfigSync()
     _githubStatus.value = ghConfig?.toPublicStatus() ?: GitHubPublicStatus()
-    _hasGeminiKey.value = !loadGeminiApiKeySync().isNullOrBlank()
+    val aiMap = loadAiKeysMapSync()
+    val legacyGemini = loadGeminiApiKeySync()
+    val providers = mutableSetOf<AiProviderKind>()
+    if (!legacyGemini.isNullOrBlank() || !aiMap[AiProviderKind.GOOGLE_GEMINI].isNullOrBlank()) {
+      providers.add(AiProviderKind.GOOGLE_GEMINI)
+    }
+    if (!aiMap[AiProviderKind.OPENROUTER].isNullOrBlank()) {
+      providers.add(AiProviderKind.OPENROUTER)
+    }
+    if (!aiMap[AiProviderKind.OPENAI_COMPATIBLE].isNullOrBlank()) {
+      providers.add(AiProviderKind.OPENAI_COMPATIBLE)
+    }
+    _configuredAiProviders.value = providers
+    _hasGeminiKey.value = providers.isNotEmpty()
+    _hasReleaseSigning.value = loadReleaseSigningSync()?.isComplete == true
   }
 
-  /**
-   * Task 1 & 2: Inspect accessible legacy APK Builder / GitHub Builder stores and environment
-   * configuration. Migrates real accessible settings into AES-GCM encrypted storage and wipes
-   * plaintext legacy values. Never invents or fabricates missing credentials.
-   */
   suspend fun discoverAndMigrateExistingConfig(): ConfigDiscoveryResult =
     withContext(Dispatchers.IO) {
       val existing = loadGitHubConfigSync()
@@ -54,7 +102,6 @@ class SecureVaultRepository(
         return@withContext ConfigDiscoveryResult.AlreadyConfigured(status)
       }
 
-      // 1. Check legacy APK Builder SharedPreferences files if present from an earlier install
       val legacyPrefNames =
         listOf(
           "apk_builder_config",
@@ -74,7 +121,6 @@ class SecureVaultRepository(
                 tokenRotationRecommended = true,
               )
             saveGitHubConfigSync(migrated)
-            // Wipe insecure legacy plaintext keys after verified encrypted migration
             legacyPrefs.edit().clear().apply()
             _discoveryNotice.value =
               "Migrated existing APK Builder GitHub configuration into Keystore AES-GCM vault. Token rotation is recommended."
@@ -87,7 +133,6 @@ class SecureVaultRepository(
         }
       }
 
-      // 2. Check environment / system properties if provided by build/runtime environment
       val envMap =
         mapOf(
           "GITHUB_TOKEN" to (envProvider("GITHUB_TOKEN") ?: envProvider("GH_TOKEN") ?: ""),
@@ -116,7 +161,6 @@ class SecureVaultRepository(
         )
       }
 
-      // 3. Nothing accessible — report honestly what is missing without inventing values
       val missing =
         listOf(
           "GitHub Personal Access Token",
@@ -229,16 +273,10 @@ class SecureVaultRepository(
     }
 
   suspend fun saveGeminiApiKey(apiKey: String) =
-    withContext(Dispatchers.IO) {
-      val trimmed = apiKey.trim()
-      if (trimmed.isBlank()) return@withContext
-      val encrypted = cryptoEngine.encrypt(trimmed)
-      vaultPrefs.edit().putString(KEY_GEMINI_API_KEY_ENC, encrypted.serialize()).apply()
-      _hasGeminiKey.value = true
-    }
+    saveAiProviderKey(AiProviderKind.GOOGLE_GEMINI, apiKey)
 
   suspend fun getGeminiApiKey(): String? =
-    withContext(Dispatchers.IO) { loadGeminiApiKeySync() }
+    getAiProviderKey(AiProviderKind.GOOGLE_GEMINI)
 
   private fun loadGeminiApiKeySync(): String? {
     val raw = vaultPrefs.getString(KEY_GEMINI_API_KEY_ENC, null) ?: return null
@@ -252,8 +290,113 @@ class SecureVaultRepository(
 
   suspend fun clearGeminiApiKey() =
     withContext(Dispatchers.IO) {
-      vaultPrefs.edit().remove(KEY_GEMINI_API_KEY_ENC).apply()
-      _hasGeminiKey.value = false
+      vaultPrefs.edit().remove(KEY_GEMINI_API_KEY_ENC).remove(KEY_AI_KEYS_MAP_ENC).apply()
+      refreshStatusFlags()
+    }
+
+  suspend fun saveAiProviderKey(provider: AiProviderKind, apiKey: String) =
+    withContext(Dispatchers.IO) {
+      val trimmed = apiKey.trim()
+      if (trimmed.isBlank()) return@withContext
+      val currentMap = loadAiKeysMapSync().toMutableMap()
+      currentMap[provider] = trimmed
+      saveAiKeysMapSync(currentMap)
+      if (provider == AiProviderKind.GOOGLE_GEMINI) {
+        val enc = cryptoEngine.encrypt(trimmed)
+        vaultPrefs.edit().putString(KEY_GEMINI_API_KEY_ENC, enc.serialize()).apply()
+      }
+      refreshStatusFlags()
+    }
+
+  suspend fun getAiProviderKey(provider: AiProviderKind): String? =
+    withContext(Dispatchers.IO) {
+      val map = loadAiKeysMapSync()
+      val fromMap = map[provider]?.takeIf { it.isNotBlank() }
+      if (fromMap != null) return@withContext fromMap
+      if (provider == AiProviderKind.GOOGLE_GEMINI) loadGeminiApiKeySync() else null
+    }
+
+  suspend fun getAllAiProviderKeys(): Map<AiProviderKind, String> =
+    withContext(Dispatchers.IO) {
+      val map = loadAiKeysMapSync().toMutableMap()
+      val legacyGemini = loadGeminiApiKeySync()
+      if (!legacyGemini.isNullOrBlank() && !map.containsKey(AiProviderKind.GOOGLE_GEMINI)) {
+        map[AiProviderKind.GOOGLE_GEMINI] = legacyGemini
+      }
+      map
+    }
+
+  suspend fun clearAiProviderKey(provider: AiProviderKind) =
+    withContext(Dispatchers.IO) {
+      val map = loadAiKeysMapSync().toMutableMap()
+      map.remove(provider)
+      saveAiKeysMapSync(map)
+      if (provider == AiProviderKind.GOOGLE_GEMINI) {
+        vaultPrefs.edit().remove(KEY_GEMINI_API_KEY_ENC).apply()
+      }
+      refreshStatusFlags()
+    }
+
+  private fun loadAiKeysMapSync(): Map<AiProviderKind, String> {
+    val raw = vaultPrefs.getString(KEY_AI_KEYS_MAP_ENC, null) ?: return emptyMap()
+    val payload = EncryptedPayload.deserialize(raw) ?: return emptyMap()
+    return try {
+      val json = JSONObject(cryptoEngine.decrypt(payload))
+      val result = mutableMapOf<AiProviderKind, String>()
+      AiProviderKind.entries.forEach { kind ->
+        val value = json.optString(kind.name, "").trim()
+        if (value.isNotBlank()) result[kind] = value
+      }
+      result
+    } catch (_: Exception) {
+      emptyMap()
+    }
+  }
+
+  private fun saveAiKeysMapSync(map: Map<AiProviderKind, String>) {
+    val json = JSONObject()
+    map.forEach { (kind, value) -> json.put(kind.name, value) }
+    val enc = cryptoEngine.encrypt(json.toString())
+    vaultPrefs.edit().putString(KEY_AI_KEYS_MAP_ENC, enc.serialize()).apply()
+  }
+
+  suspend fun saveReleaseSigningConfig(config: ReleaseSigningConfig) =
+    withContext(Dispatchers.IO) {
+      val json =
+        JSONObject().apply {
+          put("keystoreBase64", config.keystoreBase64)
+          put("storePassword", config.storePassword)
+          put("keyAlias", config.keyAlias)
+          put("keyPassword", config.keyPassword)
+        }
+      val enc = cryptoEngine.encrypt(json.toString())
+      vaultPrefs.edit().putString(KEY_RELEASE_SIGNING_ENC, enc.serialize()).apply()
+      refreshStatusFlags()
+    }
+
+  suspend fun getReleaseSigningConfig(): ReleaseSigningConfig? =
+    withContext(Dispatchers.IO) { loadReleaseSigningSync() }
+
+  private fun loadReleaseSigningSync(): ReleaseSigningConfig? {
+    val raw = vaultPrefs.getString(KEY_RELEASE_SIGNING_ENC, null) ?: return null
+    val payload = EncryptedPayload.deserialize(raw) ?: return null
+    return try {
+      val json = JSONObject(cryptoEngine.decrypt(payload))
+      ReleaseSigningConfig(
+        keystoreBase64 = json.optString("keystoreBase64", ""),
+        storePassword = json.optString("storePassword", ""),
+        keyAlias = json.optString("keyAlias", ""),
+        keyPassword = json.optString("keyPassword", ""),
+      )
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  suspend fun clearReleaseSigningConfig() =
+    withContext(Dispatchers.IO) {
+      vaultPrefs.edit().remove(KEY_RELEASE_SIGNING_ENC).apply()
+      refreshStatusFlags()
     }
 
   fun dismissDiscoveryNotice() {
@@ -264,5 +407,7 @@ class SecureVaultRepository(
     private const val VAULT_PREFS_NAME = "nebula_ide_secure_vault"
     private const val KEY_GITHUB_CONFIG_ENC = "github_config_aes_gcm"
     private const val KEY_GEMINI_API_KEY_ENC = "gemini_api_key_aes_gcm"
+    private const val KEY_AI_KEYS_MAP_ENC = "ai_provider_keys_map_aes_gcm"
+    private const val KEY_RELEASE_SIGNING_ENC = "release_signing_aes_gcm"
   }
 }

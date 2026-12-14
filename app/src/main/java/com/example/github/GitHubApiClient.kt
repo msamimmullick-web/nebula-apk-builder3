@@ -42,6 +42,78 @@ class GitHubApiClient(
       }
     }
 
+  suspend fun listUserRepositories(token: String): Result<List<GitHubRepoSummary>> =
+    withContext(Dispatchers.IO) {
+      if (token.isBlank()) return@withContext Result.failure(IllegalArgumentException("Token required"))
+      try {
+        val req =
+          buildAuthorizedRequest("$apiBaseUrl/user/repos?sort=updated&per_page=30", token)
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+          val body = resp.body?.string().orEmpty()
+          if (!resp.isSuccessful) {
+            return@withContext Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+          }
+          val arr = JSONArray(body)
+          val repos =
+            buildList {
+              for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val full = obj.optString("full_name", "")
+                val owner = obj.optJSONObject("owner")?.optString("login", full.substringBefore('/')) ?: ""
+                val name = obj.optString("name", full.substringAfter('/'))
+                add(
+                  GitHubRepoSummary(
+                    fullName = full,
+                    owner = owner,
+                    name = name,
+                    defaultBranch = obj.optString("default_branch", "main"),
+                    isPrivate = obj.optBoolean("private", false),
+                    htmlUrl = obj.optString("html_url", "https://github.com/$full"),
+                  ),
+                )
+              }
+            }
+          Result.success(repos)
+        }
+      } catch (e: Exception) {
+        Result.failure(e)
+      }
+    }
+
+  suspend fun createRepository(
+    token: String,
+    repoName: String,
+    isPrivate: Boolean = true,
+    description: String = "Android project created with Nebula IDE 2.0",
+  ): Result<GitHubRepoSummary> =
+    withContext(Dispatchers.IO) {
+      val cleanName = repoName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "-")
+      if (cleanName.isBlank()) {
+        return@withContext Result.failure(IllegalArgumentException("Repository name is required."))
+      }
+      val payload =
+        JSONObject().apply {
+          put("name", cleanName)
+          put("private", isPrivate)
+          put("description", description)
+          put("auto_init", true)
+        }
+      postJson("$apiBaseUrl/user/repos", token, payload).map { obj ->
+        val full = obj.optString("full_name", cleanName)
+        val owner = obj.optJSONObject("owner")?.optString("login", full.substringBefore('/')) ?: ""
+        GitHubRepoSummary(
+          fullName = full,
+          owner = owner,
+          name = obj.optString("name", cleanName),
+          defaultBranch = obj.optString("default_branch", "main"),
+          isPrivate = obj.optBoolean("private", isPrivate),
+          htmlUrl = obj.optString("html_url", "https://github.com/$full"),
+        )
+      }
+    }
+
   suspend fun validateRepository(
     token: String,
     owner: String,
@@ -91,7 +163,6 @@ class GitHubApiClient(
         }
       if (direct is GitHubValidationResult.Valid) return@withContext direct
 
-      // Fallback: list workflows and match by path suffix or name
       executeGet("$apiBaseUrl/repos/$owner/$repo/actions/workflows", token) { _, body ->
         val arr = JSONObject(body).optJSONArray("workflows") ?: JSONArray()
         for (i in 0 until arr.length()) {
@@ -109,10 +180,6 @@ class GitHubApiClient(
       }
     }
 
-  /**
-   * Automatically creates .github/workflows/<workflowFileName> if missing (and initializes
-   * empty repositories on the target branch) so users only need repo + access token.
-   */
   suspend fun ensureRepoAndWorkflowReady(
     token: String,
     owner: String,
@@ -120,6 +187,7 @@ class GitHubApiClient(
     branch: String,
     workflowFileName: String,
     workflowYaml: String,
+    forceUpdate: Boolean = false,
   ): GitHubValidationResult =
     withContext(Dispatchers.IO) {
       if (owner.isBlank() || repo.isBlank()) {
@@ -143,31 +211,29 @@ class GitHubApiClient(
         workflowFileName.trim().substringAfterLast('/').ifBlank { "android-build.yml" }
       val wfPath = ".github/workflows/$cleanWf"
 
-      // Check if workflow file already exists on the branch
       val existingFile =
         getJson("$apiBaseUrl/repos/$owner/$repo/contents/$wfPath?ref=$cleanBranch", token)
-      if (existingFile.isSuccess) {
+      if (existingFile.isSuccess && !forceUpdate) {
         return@withContext GitHubValidationResult.Valid("Workflow '$wfPath' already configured.")
       }
 
-      // Check if branch exists; if repo is empty, PUT contents creates the initial commit on branch
+      val existingSha = existingFile.getOrNull()?.optString("sha", "")?.takeIf { it.isNotBlank() }
       val branchExists =
         getJson("$apiBaseUrl/repos/$owner/$repo/branches/$cleanBranch", token).isSuccess
       val putBody =
         JSONObject().apply {
-          put("message", "Initialize Nebula IDE Android APK build workflow")
+          put("message", if (existingSha != null) "Update Nebula IDE build workflow" else "Initialize Nebula IDE Android APK build workflow")
           put(
             "content",
             Base64.encodeToString(workflowYaml.toByteArray(Charsets.UTF_8), Base64.NO_WRAP),
           )
-          if (branchExists) {
-            put("branch", cleanBranch)
-          }
+          if (branchExists) put("branch", cleanBranch)
+          if (existingSha != null) put("sha", existingSha)
         }
       val putRes = putJson("$apiBaseUrl/repos/$owner/$repo/contents/$wfPath", token, putBody)
       putRes.fold(
         onSuccess = {
-          GitHubValidationResult.Valid("Auto-created '$wfPath' on $owner/$repo ($cleanBranch).")
+          GitHubValidationResult.Valid("Configured '$wfPath' on $owner/$repo ($cleanBranch).")
         },
         onFailure = { err ->
           GitHubValidationResult.Invalid(
@@ -178,8 +244,8 @@ class GitHubApiClient(
     }
 
   /**
-   * Uploads all project files to the configured GitHub repository branch in one atomic Git commit
-   * via the Git Data API (ref -> commit -> blobs -> tree -> commit -> update ref).
+   * Uploads all project files (including binary PNG icons, fonts, and raw assets) in one
+   * atomic Git Data API commit while preserving the `.github/workflows/` folder.
    */
   suspend fun uploadProjectCommit(
     config: GitHubConfig,
@@ -192,34 +258,32 @@ class GitHubApiClient(
         val repo = config.repositoryName
         val branch = config.branchName
         val token = config.personalAccessToken
-
-        // Optional subdirectory prefix if storageUri uses .../tree/{branch}/{subdir}
         val subPathPrefix = extractStorageSubPath(config.storageUri, branch)
 
-        // 1. Get current head ref SHA
         val refJson =
           getJson("$apiBaseUrl/repos/$owner/$repo/git/ref/heads/$branch", token)
             .getOrElse { return@withContext Result.failure(it) }
         val baseCommitSha = refJson.getJSONObject("object").getString("sha")
 
-        // 2. Get base commit's tree SHA
         val commitJson =
           getJson("$apiBaseUrl/repos/$owner/$repo/git/commits/$baseCommitSha", token)
             .getOrElse { return@withContext Result.failure(it) }
         val baseTreeSha = commitJson.getJSONObject("tree").getString("sha")
 
-        // 3. Create blobs and build tree entries
         val treeEntries = JSONArray()
         for (file in files) {
           val cleanPath = file.relativePath.trimStart('/')
           val fullRepoPath =
             if (subPathPrefix.isNotBlank()) "$subPathPrefix/$cleanPath" else cleanPath
+          val encodedPayload =
+            if (file.isBinary && file.base64Content.isNotBlank()) {
+              file.base64Content
+            } else {
+              Base64.encodeToString(file.content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            }
           val blobBody =
             JSONObject().apply {
-              put(
-                "content",
-                Base64.encodeToString(file.content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP),
-              )
+              put("content", encodedPayload)
               put("encoding", "base64")
             }
           val blobRes =
@@ -237,7 +301,6 @@ class GitHubApiClient(
           )
         }
 
-        // 4. Create new tree based on existing base tree (preserves .github/workflows/*)
         val treeBody =
           JSONObject().apply {
             put("base_tree", baseTreeSha)
@@ -248,7 +311,6 @@ class GitHubApiClient(
             .getOrElse { return@withContext Result.failure(it) }
         val newTreeSha = newTreeRes.getString("sha")
 
-        // 5. Create commit
         val newCommitBody =
           JSONObject().apply {
             put("message", commitMessage)
@@ -260,7 +322,6 @@ class GitHubApiClient(
             .getOrElse { return@withContext Result.failure(it) }
         val newCommitSha = newCommitRes.getString("sha")
 
-        // 6. Fast-forward branch ref
         val updateRefBody =
           JSONObject().apply {
             put("sha", newCommitSha)
@@ -278,6 +339,8 @@ class GitHubApiClient(
   suspend fun triggerWorkflowDispatch(
     config: GitHubConfig,
     projectName: String,
+    compileSdk: Int = 36,
+    buildType: String = "debug",
   ): Result<Unit> =
     withContext(Dispatchers.IO) {
       val owner = config.repositoryOwner
@@ -286,7 +349,23 @@ class GitHubApiClient(
       val subPath = extractStorageSubPath(config.storageUri, config.branchName).ifBlank { "." }
       val url = "$apiBaseUrl/repos/$owner/$repo/actions/workflows/$workflowId/dispatches"
 
-      val withInputs =
+      val withV2Inputs =
+        JSONObject().apply {
+          put("ref", config.branchName)
+          put(
+            "inputs",
+            JSONObject().apply {
+              put("project_name", projectName)
+              put("project_path", subPath)
+              put("compile_sdk", compileSdk.toString())
+              put("build_type", buildType.lowercase())
+            },
+          )
+        }
+      val v2Try = postEmpty(url, config.personalAccessToken, withV2Inputs)
+      if (v2Try.isSuccess) return@withContext Result.success(Unit)
+
+      val v1Inputs =
         JSONObject().apply {
           put("ref", config.branchName)
           put(
@@ -297,10 +376,9 @@ class GitHubApiClient(
             },
           )
         }
-      val firstTry = postEmpty("$url", config.personalAccessToken, withInputs)
-      if (firstTry.isSuccess) return@withContext Result.success(Unit)
+      val v1Try = postEmpty(url, config.personalAccessToken, v1Inputs)
+      if (v1Try.isSuccess) return@withContext Result.success(Unit)
 
-      // Fallback if target workflow defines no workflow_dispatch inputs
       val minimalBody = JSONObject().put("ref", config.branchName)
       postEmpty(url, config.personalAccessToken, minimalBody)
     }
@@ -322,7 +400,6 @@ class GitHubApiClient(
       for (i in 0 until runs.length()) {
         val r = runs.optJSONObject(i) ?: continue
         val createdAt = parseIsoTimestamp(r.optString("created_at", ""))
-        // Match runs created near or after dispatch (allowing 15s clock skew)
         if (createdAt == 0L || createdAt >= afterEpochMs - 15_000L) {
           val runId = r.getLong("id")
           return@withContext getWorkflowRunDetails(config, runId).map { it }
@@ -372,6 +449,8 @@ class GitHubApiClient(
           conclusion = runJson.optString("conclusion", ""),
           htmlUrl = runJson.optString("html_url", ""),
           steps = steps,
+          createdAtIso = runJson.optString("created_at", ""),
+          updatedAtIso = runJson.optString("updated_at", ""),
         ),
       )
     }
@@ -408,15 +487,12 @@ class GitHubApiClient(
       Result.success(list)
     }
 
-  /**
-   * Downloads the authorized GitHub Actions artifact ZIP and extracts the .apk binary.
-   * Never exposes the Personal Access Token in URLs or logs.
-   */
   suspend fun downloadAndExtractApkArtifact(
     config: GitHubConfig,
     artifactId: Long,
     outputDir: File,
     preferredFileName: String,
+    onProgress: (Float) -> Unit = {},
   ): Result<File> =
     withContext(Dispatchers.IO) {
       val owner = config.repositoryOwner
@@ -430,9 +506,26 @@ class GitHubApiClient(
               IllegalStateException("Artifact download failed with HTTP ${response.code}"),
             )
           }
-          val zipBytes =
-            response.body?.bytes()
+          val body =
+            response.body
               ?: return@withContext Result.failure(IllegalStateException("Empty artifact payload."))
+          val totalBytes = body.contentLength()
+          val zipBytes =
+            body.byteStream().use { inp ->
+              val buffer = ByteArray(16 * 1024)
+              val out = java.io.ByteArrayOutputStream()
+              var downloaded = 0L
+              while (true) {
+                val read = inp.read(buffer)
+                if (read == -1) break
+                out.write(buffer, 0, read)
+                downloaded += read
+                if (totalBytes > 0) {
+                  onProgress((downloaded.toFloat() / totalBytes).coerceIn(0f, 0.95f))
+                }
+              }
+              out.toByteArray()
+            }
           outputDir.mkdirs()
 
           ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
@@ -444,6 +537,7 @@ class GitHubApiClient(
                     .replace(Regex("[^a-zA-Z0-9._-]"), "_")
                 val outFile = File(outputDir, safeName)
                 FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
+                onProgress(1f)
                 return@withContext Result.success(outFile)
               }
               zis.closeEntry()
@@ -451,9 +545,9 @@ class GitHubApiClient(
             }
           }
 
-          // If artifact archive didn't contain a nested .apk entry, save the zip safely
           val fallback = File(outputDir, "$preferredFileName.zip")
           fallback.writeBytes(zipBytes)
+          onProgress(1f)
           Result.success(fallback)
         }
       } catch (e: Exception) {
@@ -673,6 +767,7 @@ class GitHubApiClient(
         rawWorkflowStatus = snapshot.status,
         rawConclusion = snapshot.conclusion,
         activeStepName = activeStep,
+        sdkInstallState = stepState("sdk", "android"),
       )
     }
   }

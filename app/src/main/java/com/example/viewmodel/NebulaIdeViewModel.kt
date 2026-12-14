@@ -1,9 +1,14 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AiCodingAction
+import com.example.ai.AiProviderClient
+import com.example.ai.AiVoiceManager
+import com.example.ai.ChangeKind
+import com.example.ai.DiscoveredAiModel
 import com.example.ai.DiscoveredGeminiModel
 import com.example.ai.GeminiApiClient
 import com.example.ai.GeminiCodingEngine
@@ -12,27 +17,40 @@ import com.example.ai.GeminiGenerationResult
 import com.example.ai.ModelTierStatus
 import com.example.ai.ProposedFileChange
 import com.example.data.db.BuildHistoryEntity
+import com.example.data.db.BuildPresetEntity
+import com.example.data.db.CodeSnippetEntity
 import com.example.data.db.NebulaDatabase
+import com.example.data.db.ProjectBackupEntity
+import com.example.data.prefs.AppThemeMode
+import com.example.data.prefs.EditorFontOption
 import com.example.data.prefs.IdePreferences
 import com.example.data.prefs.IdePreferencesRepository
 import com.example.data.prefs.NeonAccentTheme
+import com.example.data.prefs.SyntaxThemePreset
+import com.example.github.BuildLogParser
 import com.example.github.BuildMonitorStages
 import com.example.github.BuildNotificationHelper
 import com.example.github.BuildResultSummary
 import com.example.github.GitHubApiClient
-import com.example.github.GitHubArtifactInfo
 import com.example.github.GitHubValidationResult
 import com.example.github.StageState
 import com.example.project.AndroidProject
+import com.example.project.FileLanguage
+import com.example.project.GeneratedIconResources
+import com.example.project.LauncherIconGenerator
+import com.example.project.ProjectCreationConfig
 import com.example.project.ProjectFile
+import com.example.project.ProjectInsightsEngine
 import com.example.project.ProjectMode
 import com.example.project.ProjectRepository
 import com.example.project.ProjectScaffolder
 import com.example.project.ProjectSummary
-import com.example.security.ConfigDiscoveryResult
+import com.example.project.SdkCatalogRepository
+import com.example.security.AiProviderKind
 import com.example.security.ConfigSource
 import com.example.security.GitHubConfig
 import com.example.security.GitHubPublicStatus
+import com.example.security.ReleaseSigningConfig
 import com.example.security.SecureVaultRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -53,10 +71,15 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   private val vault = SecureVaultRepository(application)
   private val prefsRepo = IdePreferencesRepository(application)
   private val projectRepo = ProjectRepository(application)
-  private val buildHistoryDao = NebulaDatabase.getInstance(application).buildHistoryDao()
+  private val db = NebulaDatabase.getInstance(application)
+  private val buildHistoryDao = db.buildHistoryDao()
+  private val ideV2Dao = db.ideV2Dao()
   private val geminiClient = GeminiApiClient()
-  private val geminiEngine = GeminiCodingEngine(geminiClient)
+  private val aiProviderClient = AiProviderClient()
+  private val geminiEngine = GeminiCodingEngine(geminiClient, aiProviderClient)
   private val githubClient = GitHubApiClient()
+  private val sdkCatalogRepo = SdkCatalogRepository()
+  private val voiceManager = AiVoiceManager(application)
 
   private val _uiState = MutableStateFlow(IdeUiState())
   val uiState: StateFlow<IdeUiState> = _uiState.asStateFlow()
@@ -77,23 +100,88 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       initialValue = emptyList(),
     )
 
+  val projectBackups: StateFlow<List<ProjectBackupEntity>> =
+    ideV2Dao.observeAllBackups().stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5000),
+      initialValue = emptyList(),
+    )
+
+  val codeSnippets: StateFlow<List<CodeSnippetEntity>> =
+    ideV2Dao.observeAllSnippets().stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5000),
+      initialValue = emptyList(),
+    )
+
+  val buildPresets: StateFlow<List<BuildPresetEntity>> =
+    ideV2Dao.observeAllPresets().stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5000),
+      initialValue = emptyList(),
+    )
+
   val githubStatus: StateFlow<GitHubPublicStatus> = vault.githubStatus
   val hasGeminiKey: StateFlow<Boolean> = vault.hasGeminiKey
+  val configuredAiProviders: StateFlow<Set<AiProviderKind>> = vault.configuredAiProviders
+  val hasReleaseSigning: StateFlow<Boolean> = vault.hasReleaseSigning
   val discoveryNotice: StateFlow<String?> = vault.discoveryNotice
 
   private var buildMonitorJob: Job? = null
+  private var aiCodingJob: Job? = null
+  private var autoSaveJob: Job? = null
 
   init {
     bootstrapApp()
+    observeVoiceState()
+    startAutoSaveLoop()
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    voiceManager.shutdown()
+  }
+
+  private fun observeVoiceState() {
+    viewModelScope.launch {
+      voiceManager.availableVoices.collect { voices ->
+        _uiState.update { it.copy(voiceAvailableVoices = voices) }
+      }
+    }
+    viewModelScope.launch {
+      voiceManager.isSpeaking.collect { speaking ->
+        _uiState.update { it.copy(isVoiceSpeaking = speaking) }
+      }
+    }
+  }
+
+  private fun startAutoSaveLoop() {
+    autoSaveJob?.cancel()
+    autoSaveJob =
+      viewModelScope.launch {
+        while (true) {
+          val prefs = prefsRepo.preferencesFlow.first()
+          delay((prefs.autoSaveIntervalSeconds.coerceIn(5, 120) * 1000L))
+          if (prefs.autoSaveEnabled && _uiState.value.openTabs.any { it.isDirty }) {
+            saveActiveProjectIfDirty()
+          }
+        }
+      }
   }
 
   private fun bootstrapApp() {
     viewModelScope.launch {
-      // 1. Inspect and migrate any accessible legacy GitHub APK Builder configuration
+      // Seed built-in snippets & build presets once cleanly
+      if (ideV2Dao.countSnippets() == 0) {
+        ideV2Dao.insertSnippets(ProjectInsightsEngine.defaultSnippets())
+      }
+      if (ideV2Dao.countPresets() == 0) {
+        ideV2Dao.insertPresets(ProjectInsightsEngine.defaultPresets())
+      }
+
       val discovery = vault.discoverAndMigrateExistingConfig()
       _uiState.update { it.copy(configDiscoveryResult = discovery) }
 
-      // 2. Load projects or create clean starter Java project
       projectRepo.refreshProjectList()
       val prefs = prefsRepo.preferencesFlow.first()
       val summaries = projectRepo.projects.value
@@ -106,26 +194,39 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           projectRepo.openProject(targetId)
         } else {
           projectRepo.createProject(
-            name = "HelloNebula",
-            packageName = "com.nebula.hello",
-            mode = ProjectMode.SINGLE_JAVA,
+            ProjectCreationConfig(
+              name = "HelloNebula",
+              packageName = "com.nebula.hello",
+              applicationId = "com.nebula.hello",
+              mode = ProjectMode.FULL_PROJECT,
+            ),
           )
         }
       loadedProject?.let { openProjectInEditor(it) }
 
-      // 3. Check Gemini API Key & auto-discover models if already stored
-      val savedGeminiKey = vault.getGeminiApiKey()
-      if (savedGeminiKey.isNullOrBlank()) {
-        if (!prefs.firstLaunchGeminiPromptDismissed) {
-          _uiState.update { it.copy(showFirstLaunchGeminiDialog = true) }
-        }
-      } else {
-        refreshGeminiModelsInternal(savedGeminiKey)
+      // Auto-discover AI models if any API key is saved
+      val savedKeys = vault.getAllAiProviderKeys()
+      if (savedKeys.isNotEmpty()) {
+        val (provider, key) = savedKeys.entries.first()
+        discoverAiProviderModelsInternal(key, provider)
       }
+
+      // Refresh Android SDK catalog quietly in background
+      refreshSdkCatalog()
     }
   }
 
-  // region Snackbar & Notices
+  // region Navigation & Notices
+  fun consumePendingNotificationRoute(route: String?) {
+    if (!route.isNullOrBlank()) {
+      _uiState.update { it.copy(pendingNotificationRoute = route) }
+    }
+  }
+
+  fun clearPendingNotificationRoute() {
+    _uiState.update { it.copy(pendingNotificationRoute = null) }
+  }
+
   fun showMessage(msg: String) {
     _uiState.update { it.copy(snackbarMessage = msg) }
   }
@@ -150,13 +251,76 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   }
   // endregion
 
-  // region Project Management
+  // region Dynamic Android SDK Catalog
+  fun refreshSdkCatalog() {
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(sdkCatalogState = it.sdkCatalogState.copy(isRefreshing = true))
+      }
+      val res = sdkCatalogRepo.fetchAvailableSdkCatalog()
+      _uiState.update { state ->
+        res.fold(
+          onSuccess = { list ->
+            state.copy(
+              sdkCatalogState =
+                SdkCatalogState(
+                  platforms = list,
+                  isRefreshing = false,
+                  lastUpdatedNotice = "Synced ${list.size} Android SDK platforms from repository2-1.xml",
+                ),
+            )
+          },
+          onFailure = {
+            state.copy(
+              sdkCatalogState =
+                state.sdkCatalogState.copy(
+                  isRefreshing = false,
+                  lastUpdatedNotice = "Offline SDK baseline loaded (API 21–36); GitHub Actions installs any missing target SDK automatically.",
+                ),
+            )
+          },
+        )
+      }
+    }
+  }
+  // endregion
+
+  // region Project Management, Templates, Icon Apply & Backups
   fun createNewProject(name: String, packageName: String, mode: ProjectMode) {
+    createConfiguredProject(
+      config =
+        ProjectCreationConfig(
+          name = name,
+          packageName = packageName,
+          applicationId = packageName,
+          mode = mode,
+        ),
+      iconResources = null,
+    )
+  }
+
+  fun createConfiguredProject(
+    config: ProjectCreationConfig,
+    iconResources: GeneratedIconResources?,
+  ) {
     viewModelScope.launch {
       saveActiveProjectIfDirty()
-      val created = projectRepo.createProject(name, packageName, mode)
+      val created = projectRepo.createProject(config, iconResources)
       openProjectInEditor(created)
-      showMessage("Created ${mode.label}: ${created.name}")
+      showMessage(
+        "Created ${created.name} (${created.programmingLanguage.label}, Target API ${created.targetSdk})",
+      )
+    }
+  }
+
+  fun applyIconToActiveProject(iconResources: GeneratedIconResources) {
+    viewModelScope.launch {
+      val current = _uiState.value.activeProject ?: return@launch
+      val updated = projectRepo.applyIconToProject(current, iconResources)
+      projectRepo.saveProject(updated)
+      _uiState.update { it.copy(activeProject = updated) }
+      refreshInsights(updated)
+      showMessage("Updated launcher & adaptive mipmap icons for ${updated.name}")
     }
   }
 
@@ -172,8 +336,9 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   private suspend fun openProjectInEditor(project: AndroidProject) {
     prefsRepo.setActiveProjectId(project.id)
     val defaultFile =
-      project.files.firstOrNull { it.relativePath.endsWith("MainActivity.java") }
-        ?: project.files.firstOrNull()
+      project.files.firstOrNull {
+        it.relativePath.endsWith("MainActivity.kt") || it.relativePath.endsWith("MainActivity.java")
+      } ?: project.files.firstOrNull { !it.isBinary }
     val tabs =
       if (defaultFile != null) {
         listOf(
@@ -191,6 +356,34 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         activeProject = project,
         openTabs = tabs,
         activeTabPath = defaultFile?.relativePath,
+        lastPreAiFilesSnapshot = null,
+        aiState = it.aiState.copy(canUndoLastAiApply = false),
+      )
+    }
+    refreshInsights(project)
+  }
+
+  private fun refreshInsights(project: AndroidProject) {
+    val diags = ProjectInsightsEngine.runLiveDiagnostics(project)
+    val health = ProjectInsightsEngine.computeHealthReport(project)
+    val deps = ProjectInsightsEngine.inspectDependencies(project)
+    val perms = ProjectInsightsEngine.inspectManifestPermissions(project)
+    val symbols = ProjectInsightsEngine.extractProjectSymbols(project)
+    val query = _uiState.value.insightsState.projectSearchQuery
+    val hits =
+      if (query.isNotBlank()) ProjectInsightsEngine.searchAcrossProject(project, query)
+      else emptyList()
+    _uiState.update { state ->
+      state.copy(
+        insightsState =
+          state.insightsState.copy(
+            diagnostics = diags,
+            healthReport = health,
+            dependencies = deps,
+            permissions = perms,
+            symbols = symbols,
+            projectSearchHits = hits,
+          ),
       )
     }
   }
@@ -207,7 +400,9 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     val tabsMap = _uiState.value.openTabs.associateBy { it.relativePath }
     val updatedFiles =
       current.files.map { f ->
-        tabsMap[f.relativePath]?.let { tab -> f.copy(content = tab.content) } ?: f
+        tabsMap[f.relativePath]?.let { tab ->
+          if (f.isBinary) f else f.copy(content = tab.content)
+        } ?: f
       }
     var updatedProject = current.copy(files = updatedFiles)
     if (updatedProject.mode == ProjectMode.SINGLE_JAVA) {
@@ -220,6 +415,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         openTabs = state.openTabs.map { it.copy(isDirty = false) },
       )
     }
+    refreshInsights(updatedProject)
     return true
   }
 
@@ -249,11 +445,43 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           projectRepo.openProject(next.id)?.let { openProjectInEditor(it) }
         } else {
           val fallback =
-            projectRepo.createProject("HelloNebula", "com.nebula.hello", ProjectMode.SINGLE_JAVA)
+            projectRepo.createProject("HelloNebula", "com.nebula.hello", ProjectMode.FULL_PROJECT)
           openProjectInEditor(fallback)
         }
       }
       showMessage("Project deleted")
+    }
+  }
+
+  fun createManualProjectBackup(label: String = "manual") {
+    viewModelScope.launch {
+      saveActiveProjectIfDirty()
+      val project = _uiState.value.activeProject ?: return@launch
+      val zip = projectRepo.createProjectBackupZip(project, label)
+      ideV2Dao.insertBackup(
+        ProjectBackupEntity(
+          projectId = project.id,
+          projectName = project.name,
+          label = label,
+          backupZipPath = zip.absolutePath,
+          fileCount = project.files.size,
+          sizeBytes = zip.length(),
+          isAutoBackup = false,
+        ),
+      )
+      showMessage("Backup saved (${project.files.size} files)")
+    }
+  }
+
+  fun restoreProjectBackup(backup: ProjectBackupEntity) {
+    viewModelScope.launch {
+      val res = projectRepo.restoreProjectFromBackupZip(backup.projectId, File(backup.backupZipPath))
+      res.onSuccess { restored ->
+        openProjectInEditor(restored)
+        showMessage("Restored backup: ${backup.label}")
+      }.onFailure { err ->
+        showMessage("Restore failed: ${err.message}")
+      }
     }
   }
 
@@ -281,21 +509,55 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   fun updateProjectSearchQuery(query: String) {
     _uiState.update { it.copy(projectSearchQuery = query) }
   }
+
+  fun searchInsideActiveProject(query: String) {
+    val project = _uiState.value.activeProject ?: return
+    val hits = ProjectInsightsEngine.searchAcrossProject(project, query)
+    _uiState.update {
+      it.copy(
+        insightsState =
+          it.insightsState.copy(
+            projectSearchQuery = query,
+            projectSearchHits = hits,
+          ),
+      )
+    }
+  }
+
+  fun inspectDownloadedApk(apkFile: File) {
+    val details = ProjectInsightsEngine.inspectApkArchive(getApplication(), apkFile)
+    _uiState.update {
+      it.copy(insightsState = it.insightsState.copy(inspectedApk = details))
+    }
+  }
+
+  fun loadProjectIconPreview(projectId: String): ByteArray? =
+    projectRepo.loadProjectIconPreviewBytes(projectId)
   // endregion
 
-  // region Editor & File Explorer
+  // region Multi-File IDE Editor & File Operations
   fun toggleFileExplorer(open: Boolean? = null) {
     _uiState.update { it.copy(isFileExplorerOpen = open ?: !it.isFileExplorerOpen) }
   }
 
   fun openFileTab(relativePath: String) {
     val project = _uiState.value.activeProject ?: return
+    val file = project.files.firstOrNull { it.relativePath == relativePath } ?: return
+    val recent =
+      (listOf(relativePath) + _uiState.value.insightsState.recentFilePaths)
+        .distinct()
+        .take(12)
     val existingTab = _uiState.value.openTabs.firstOrNull { it.relativePath == relativePath }
     if (existingTab != null) {
-      _uiState.update { it.copy(activeTabPath = relativePath, isFileExplorerOpen = false) }
+      _uiState.update {
+        it.copy(
+          activeTabPath = relativePath,
+          isFileExplorerOpen = false,
+          insightsState = it.insightsState.copy(recentFilePaths = recent),
+        )
+      }
       return
     }
-    val file = project.files.firstOrNull { it.relativePath == relativePath } ?: return
     val newTab =
       EditorTabState(
         relativePath = file.relativePath,
@@ -307,6 +569,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         openTabs = it.openTabs + newTab,
         activeTabPath = file.relativePath,
         isFileExplorerOpen = false,
+        insightsState = it.insightsState.copy(recentFilePaths = recent),
       )
     }
   }
@@ -325,6 +588,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     val activePath = _uiState.value.activeTabPath ?: return
     val project = _uiState.value.activeProject ?: return
     val fileTemplate = project.files.firstOrNull { it.relativePath == activePath } ?: return
+    if (fileTemplate.isBinary) return
 
     _uiState.update { state ->
       val updatedTabs =
@@ -335,7 +599,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             tab
           } else {
             val nextUndo =
-              if (recordUndo) (tab.undoStack + tab.content).takeLast(40) else tab.undoStack
+              if (recordUndo) (tab.undoStack + tab.content).takeLast(50) else tab.undoStack
             val diags = ProjectScaffolder.analyzeFile(fileTemplate.copy(content = newContent))
             tab.copy(
               content = newContent,
@@ -357,6 +621,13 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
+  fun insertSnippetIntoActiveTab(snippetCode: String) {
+    val active = _uiState.value.activeTab ?: return
+    val separator = if (active.content.endsWith("\n")) "" else "\n"
+    updateActiveTabContent(active.content + separator + snippetCode + "\n")
+    showMessage("Inserted snippet into ${active.relativePath.substringAfterLast('/')}")
+  }
+
   fun undoActiveTab() {
     val active = _uiState.value.activeTab ?: return
     if (active.undoStack.isEmpty()) return
@@ -374,7 +645,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               content = previous,
               isDirty = true,
               undoStack = tab.undoStack.dropLast(1),
-              redoStack = (tab.redoStack + tab.content).takeLast(40),
+              redoStack = (tab.redoStack + tab.content).takeLast(50),
               diagnostics = ProjectScaffolder.analyzeFile(fileTemplate.copy(content = previous)),
             )
           }
@@ -399,7 +670,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             tab.copy(
               content = next,
               isDirty = true,
-              undoStack = (tab.undoStack + tab.content).takeLast(40),
+              undoStack = (tab.undoStack + tab.content).takeLast(50),
               redoStack = tab.redoStack.dropLast(1),
               diagnostics = ProjectScaffolder.analyzeFile(fileTemplate.copy(content = next)),
             )
@@ -414,6 +685,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     val file =
       _uiState.value.activeProject?.files?.firstOrNull { it.relativePath == active.relativePath }
         ?: return
+    if (file.isBinary) return
     val formatted = ProjectScaffolder.formatCode(active.content, file.language, preferences.value.tabSize)
     updateActiveTabContent(formatted)
     showMessage("Formatted ${file.fileName}")
@@ -452,30 +724,114 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       val updated = project.copy(files = (project.files + newFile).sortedBy { it.relativePath })
       projectRepo.saveProject(updated)
       _uiState.update { it.copy(activeProject = updated) }
+      refreshInsights(updated)
       openFileTab(cleanPath)
       showMessage("Created $cleanPath")
+    }
+  }
+
+  fun importBinaryAssetToProject(relativePath: String, bytes: ByteArray) {
+    viewModelScope.launch {
+      val project = _uiState.value.activeProject ?: return@launch
+      val cleanPath = relativePath.trim().trimStart('/')
+      if (cleanPath.isBlank() || cleanPath.contains("..")) return@launch
+      val newFile =
+        ProjectFile(
+          relativePath = cleanPath,
+          content = "[Binary Asset: ${bytes.size} bytes]",
+          isBinary = true,
+          base64Content = Base64.encodeToString(bytes, Base64.NO_WRAP),
+        )
+      val updatedFiles = project.files.filterNot { it.relativePath == cleanPath } + newFile
+      val updated = project.copy(files = updatedFiles.sortedBy { it.relativePath })
+      projectRepo.saveProject(updated)
+      _uiState.update { it.copy(activeProject = updated) }
+      refreshInsights(updated)
+      showMessage("Imported asset: $cleanPath")
+    }
+  }
+
+  fun renameOrMoveProjectFile(oldPath: String, newPath: String) {
+    viewModelScope.launch {
+      val project = _uiState.value.activeProject ?: return@launch
+      val cleanNew = newPath.trim().trimStart('/')
+      if (cleanNew.isBlank() || cleanNew.contains("..") || oldPath == cleanNew) return@launch
+      if (project.files.any { it.relativePath == cleanNew }) {
+        showMessage("Target path already exists")
+        return@launch
+      }
+      val updatedFiles =
+        project.files
+          .map { if (it.relativePath == oldPath) it.copy(relativePath = cleanNew) else it }
+          .sortedBy { it.relativePath }
+      val updated = project.copy(files = updatedFiles)
+      projectRepo.saveProject(updated)
+      _uiState.update { state ->
+        state.copy(
+          activeProject = updated,
+          openTabs =
+            state.openTabs.map { t ->
+              if (t.relativePath == oldPath) t.copy(relativePath = cleanNew) else t
+            },
+          activeTabPath = if (state.activeTabPath == oldPath) cleanNew else state.activeTabPath,
+        )
+      }
+      refreshInsights(updated)
+      showMessage("Moved to $cleanNew")
+    }
+  }
+
+  fun duplicateProjectFile(relativePath: String) {
+    viewModelScope.launch {
+      val project = _uiState.value.activeProject ?: return@launch
+      val src = project.files.firstOrNull { it.relativePath == relativePath } ?: return@launch
+      val dir = relativePath.substringBeforeLast('/', "")
+      val baseName = src.fileName.substringBeforeLast('.')
+      val ext = src.fileName.substringAfterLast('.', "")
+      val newName = if (ext.isNotBlank()) "${baseName}_copy.$ext" else "${baseName}_copy"
+      val newPath = if (dir.isNotBlank()) "$dir/$newName" else newName
+      createProjectFile(newPath, src.content)
     }
   }
 
   fun deleteProjectFile(relativePath: String) {
     viewModelScope.launch {
       val project = _uiState.value.activeProject ?: return@launch
-      if (project.mode == ProjectMode.SINGLE_JAVA && relativePath.endsWith("MainActivity.java")) {
-        showMessage("MainActivity.java is required in Single Java Mode")
+      if (project.mode == ProjectMode.SINGLE_JAVA &&
+        (relativePath.endsWith("MainActivity.java") || relativePath.endsWith("MainActivity.kt"))
+      ) {
+        showMessage("MainActivity is required in Single File Mode")
         return@launch
       }
       val updated = project.copy(files = project.files.filterNot { it.relativePath == relativePath })
       projectRepo.saveProject(updated)
       closeFileTab(relativePath)
       _uiState.update { it.copy(activeProject = updated) }
+      refreshInsights(updated)
       showMessage("Deleted $relativePath")
+    }
+  }
+
+  fun saveCustomSnippet(title: String, language: String, category: String, code: String) {
+    viewModelScope.launch {
+      if (title.isBlank() || code.isBlank()) return@launch
+      ideV2Dao.insertSnippet(
+        CodeSnippetEntity(
+          title = title.trim(),
+          language = language,
+          category = category,
+          code = code,
+          description = "User saved snippet",
+          isBuiltIn = false,
+        ),
+      )
+      showMessage("Saved snippet: $title")
     }
   }
   // endregion
 
-  // region GitHub Configuration & Atomic Replacement
+  // region GitHub Configuration, Repository Selector & Repo Creation
   fun openChangeConfigurationSheet() {
-    // Requirement 4: Never prefill or show previous secret values
     _uiState.update {
       it.copy(
         showChangeConfigSheet = true,
@@ -496,7 +852,6 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   fun updateChangeConfigDraft(transform: (ChangeConfigDraft) -> ChangeConfigDraft) {
     _uiState.update { state ->
       val updated = transform(state.changeConfigDraft)
-      // Auto-parse owner & repo if user enters owner/repo shorthand or full GitHub URI
       val parsed =
         if (updated.repositoryUri != state.changeConfigDraft.repositoryUri) {
           GitHubConfig.parseOwnerAndRepo(updated.repositoryUri)
@@ -516,12 +871,85 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         } else {
           updated
         }
-      state.copy(
-        changeConfigDraft =
-          withParsed.copy(
-            errorMessage = null,
-          ),
-      )
+      state.copy(changeConfigDraft = withParsed.copy(errorMessage = null))
+    }
+  }
+
+  fun fetchDraftRepositories() {
+    val token = _uiState.value.changeConfigDraft.accessToken.trim()
+    if (token.isBlank()) {
+      showMessage("Enter a GitHub Access Token first")
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(changeConfigDraft = it.changeConfigDraft.copy(isFetchingRepos = true))
+      }
+      val res = githubClient.listUserRepositories(token)
+      res.onSuccess { repos ->
+        _uiState.update {
+          it.copy(
+            changeConfigDraft =
+              it.changeConfigDraft.copy(
+                isFetchingRepos = false,
+                availableRepos = repos,
+                connectionValid = true,
+                connectionMessage = "Loaded ${repos.size} repositories",
+              ),
+          )
+        }
+      }.onFailure { err ->
+        _uiState.update {
+          it.copy(
+            changeConfigDraft =
+              it.changeConfigDraft.copy(
+                isFetchingRepos = false,
+                errorMessage = err.message,
+              ),
+          )
+        }
+      }
+    }
+  }
+
+  fun createNewGitHubRepoFromDraft(repoName: String, isPrivate: Boolean) {
+    val token = _uiState.value.changeConfigDraft.accessToken.trim()
+    if (token.isBlank()) {
+      showMessage("Enter a GitHub Access Token first")
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(changeConfigDraft = it.changeConfigDraft.copy(isCreatingRepo = true, errorMessage = null))
+      }
+      val res = githubClient.createRepository(token, repoName, isPrivate)
+      res.onSuccess { created ->
+        _uiState.update {
+          it.copy(
+            changeConfigDraft =
+              it.changeConfigDraft.copy(
+                isCreatingRepo = false,
+                repositoryUri = created.fullName,
+                owner = created.owner,
+                repoName = created.name,
+                branchName = created.defaultBranch,
+                storageUri = "${created.htmlUrl}/tree/${created.defaultBranch}",
+                repoValid = true,
+                repoMessage = "Created ${created.fullName}",
+              ),
+          )
+        }
+      }.onFailure { err ->
+        _uiState.update {
+          it.copy(
+            changeConfigDraft =
+              it.changeConfigDraft.copy(
+                isCreatingRepo = false,
+                errorMessage = err.message,
+              ),
+          )
+        }
+      }
     }
   }
 
@@ -609,8 +1037,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             it.changeConfigDraft.copy(isValidatingWorkflow = true, workflowMessage = null),
         )
       }
-      val wfId =
-        GitHubConfig(workflowUri = draft.workflowUri).workflowIdentifier
+      val wfId = GitHubConfig(workflowUri = draft.workflowUri).workflowIdentifier
       val res =
         githubClient.validateWorkflow(
           token = draft.accessToken,
@@ -643,10 +1070,6 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  /**
-   * Validates token, repository, and workflow first; ONLY replaces active encrypted config
-   * if all validations pass. Preserves previous working configuration on any failure.
-   */
   fun saveValidatedNewGitHubConfiguration() {
     val draft = _uiState.value.changeConfigDraft
     viewModelScope.launch {
@@ -678,8 +1101,8 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       val repo = draft.repoName.trim().ifBlank { parsedFallback?.second.orEmpty() }
       val workflowUri = draft.workflowUri.trim().ifBlank { "android-build.yml" }
       val workflowFileName = GitHubConfig(workflowUri = workflowUri).workflowIdentifier
+      val activeProject = _uiState.value.activeProject
 
-      // Auto-provision .github/workflows/android-build.yml (and branch if repo is empty)
       val autoProvisionRes =
         githubClient.ensureRepoAndWorkflowReady(
           token = draft.accessToken,
@@ -687,7 +1110,11 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           repo = repo,
           branch = branch,
           workflowFileName = workflowFileName,
-          workflowYaml = ProjectScaffolder.generateGitHubActionsWorkflowYaml(),
+          workflowYaml =
+            ProjectScaffolder.generateGitHubActionsWorkflowYaml(
+              defaultCompileSdk = activeProject?.compileSdk ?: 36,
+              defaultGradleVersion = activeProject?.gradleVersion ?: "8.11.1",
+            ),
         )
       if (autoProvisionRes is GitHubValidationResult.Invalid) {
         _uiState.update {
@@ -765,140 +1192,200 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           changeConfigDraft = ChangeConfigDraft(),
         )
       }
-      showMessage("GitHub connected & build workflow ready!")
+      showMessage("GitHub connected & build workflow ready")
     }
   }
   // endregion
 
-  // region Gemini API Configuration & Model Discovery
-  fun testAndSaveGeminiApiKey(apiKeyInput: String, saveAfterTest: Boolean) {
+  // region AI Provider Auto-Discovery, Streaming Coding, Diff & Voice
+  fun connectAiApiKeyWithAutoDiscovery(
+    apiKeyInput: String,
+    providerOverride: AiProviderKind? = null,
+    saveAfterVerify: Boolean = true,
+  ) {
     val clean = apiKeyInput.trim()
     if (clean.isBlank()) {
       _uiState.update {
         it.copy(
           geminiState =
             it.geminiState.copy(
-              connectionMessage = "Enter a valid Gemini API key.",
+              connectionMessage = "Enter a valid API key.",
               isError = true,
             ),
         )
       }
       return
     }
+    val provider = providerOverride ?: AiProviderKind.detectFromKey(clean)
     viewModelScope.launch {
       _uiState.update {
         it.copy(
           geminiState =
             it.geminiState.copy(
               isTesting = true,
-              connectionMessage = "Discovering accessible Gemini models...",
+              activeProvider = provider,
+              connectionMessage = "Validating ${provider.label} key & discovering free coding models...",
               isError = false,
             ),
         )
       }
-      when (val res = geminiClient.discoverModels(clean)) {
-        is GeminiDiscoveryResult.Failure -> {
+
+      val res =
+        aiProviderClient.discoverAndAutoSelect(
+          apiKey = clean,
+          providerOverride = provider,
+          customOpenAiBaseUrl = preferences.value.customOpenAiBaseUrl,
+        )
+      res
+        .onSuccess { discovery ->
+          if (saveAfterVerify) {
+            vault.saveAiProviderKey(discovery.provider, clean)
+            prefsRepo.dismissFirstLaunchGeminiPrompt()
+          }
+          applyAutoDiscoveryResult(discovery)
+        }
+        .onFailure { err ->
           _uiState.update {
             it.copy(
               geminiState =
                 it.geminiState.copy(
                   isTesting = false,
-                  connectionMessage = res.message,
+                  isRefreshingModels = false,
+                  connectionMessage = err.message ?: "API validation failed.",
                   isError = true,
                 ),
             )
           }
         }
-        is GeminiDiscoveryResult.Success -> {
-          if (saveAfterTest) {
-            vault.saveGeminiApiKey(clean)
-            prefsRepo.dismissFirstLaunchGeminiPrompt()
-          }
-          applyDiscoveredModels(res.models, saved = saveAfterTest)
-        }
-      }
     }
+  }
+
+  fun testAndSaveGeminiApiKey(apiKeyInput: String, saveAfterTest: Boolean) {
+    connectAiApiKeyWithAutoDiscovery(apiKeyInput, AiProviderKind.GOOGLE_GEMINI, saveAfterTest)
   }
 
   fun refreshGeminiModels() {
     viewModelScope.launch {
-      val key = vault.getGeminiApiKey()
+      val activeProvider = _uiState.value.geminiState.activeProvider
+      val key =
+        vault.getAiProviderKey(activeProvider)
+          ?: vault.getAllAiProviderKeys().entries.firstOrNull()?.let { (k, v) ->
+            _uiState.update { s -> s.copy(geminiState = s.geminiState.copy(activeProvider = k)) }
+            v
+          }
       if (key.isNullOrBlank()) {
         _uiState.update {
           it.copy(
             geminiState =
               it.geminiState.copy(
-                connectionMessage = "Save a Gemini API key first to discover models.",
+                connectionMessage = "Enter an API key first to auto-discover models.",
                 isError = true,
               ),
           )
         }
         return@launch
       }
-      refreshGeminiModelsInternal(key)
+      discoverAiProviderModelsInternal(key, _uiState.value.geminiState.activeProvider)
     }
   }
 
-  private suspend fun refreshGeminiModelsInternal(apiKey: String) {
+  private suspend fun discoverAiProviderModelsInternal(
+    apiKey: String,
+    provider: AiProviderKind,
+  ) {
     _uiState.update {
       it.copy(geminiState = it.geminiState.copy(isRefreshingModels = true, isError = false))
     }
-    when (val res = geminiClient.discoverModels(apiKey)) {
-      is GeminiDiscoveryResult.Failure -> {
+    val autoRes =
+      aiProviderClient.discoverAndAutoSelect(
+        apiKey = apiKey,
+        providerOverride = provider,
+        customOpenAiBaseUrl = preferences.value.customOpenAiBaseUrl,
+      )
+    autoRes
+      .onSuccess { discovery -> applyAutoDiscoveryResult(discovery) }
+      .onFailure { err ->
         _uiState.update {
           it.copy(
             geminiState =
               it.geminiState.copy(
                 isRefreshingModels = false,
-                connectionMessage = res.message,
+                connectionMessage = err.message ?: "Failed discovering models.",
                 isError = true,
               ),
           )
         }
       }
-      is GeminiDiscoveryResult.Success -> applyDiscoveredModels(res.models, saved = false)
-    }
   }
 
-  private suspend fun applyDiscoveredModels(
-    models: List<DiscoveredGeminiModel>,
-    saved: Boolean,
-  ) {
-    val genCount = models.count { it.supportsContentGeneration }
-    val currentPrefs = prefsRepo.preferencesFlow.first()
-    // Auto-select sensible defaults only if none selected yet
-    if (currentPrefs.generalCodingModelId.isBlank()) {
-      models.firstOrNull { it.isEligibleForGeneralRole }?.let {
-        prefsRepo.setGeneralCodingModel(it.id)
-      }
-    }
-    if (currentPrefs.buildCodingModelId.isBlank()) {
-      models
-        .firstOrNull { it.isEligibleForBuildRole && it.tierStatus == ModelTierStatus.FREE_TIER_ELIGIBLE }
-        ?.let { prefsRepo.setBuildCodingModel(it.id) }
-        ?: models.firstOrNull { it.isEligibleForBuildRole }?.let {
-          prefsRepo.setBuildCodingModel(it.id)
+  private suspend fun applyAutoDiscoveryResult(discovery: com.example.ai.AiAutoDiscoveryResult) {
+    // Also populate legacy DiscoveredGeminiModel list when Google Gemini is active
+    val geminiModels =
+      if (discovery.provider == AiProviderKind.GOOGLE_GEMINI) {
+        discovery.models.map { m ->
+          DiscoveredGeminiModel(
+            id = m.id,
+            fullName = "models/${m.id}",
+            displayName = m.displayName,
+            description = m.pricingNote,
+            version = "",
+            supportedGenerationMethods = if (m.supportsCodeGeneration) listOf("generateContent") else emptyList(),
+            inputTokenLimit = m.contextLength,
+            outputTokenLimit = 8192,
+            supportsContentGeneration = m.supportsCodeGeneration,
+            isGeminiFamily = true,
+            tierStatus = m.tierStatus,
+          )
         }
+      } else {
+        emptyList()
+      }
+
+    // Automatically select best accessible free coding model
+    discovery.selectedModel?.let { chosen ->
+      prefsRepo.setGeneralCodingModel(chosen.id)
+      if (chosen.provider == AiProviderKind.GOOGLE_GEMINI) {
+        prefsRepo.setBuildCodingModel(chosen.id)
+      }
     }
 
-    val statusText =
-      if (saved) {
-        "API key encrypted in Keystore. Discovered $genCount content-generation models."
-      } else {
-        "Discovered ${models.size} models ($genCount support generateContent)."
-      }
     _uiState.update {
       it.copy(
-        showFirstLaunchGeminiDialog = if (saved) false else it.showFirstLaunchGeminiDialog,
+        showFirstLaunchGeminiDialog = false,
         geminiState =
           it.geminiState.copy(
             isTesting = false,
             isRefreshingModels = false,
-            discoveredModels = models,
-            connectionMessage = statusText,
-            isError = false,
+            activeProvider = discovery.provider,
+            autoDiscoveredModels = discovery.models,
+            autoSelectedModel = discovery.selectedModel,
+            fallbackModels = discovery.fallbackModels,
+            noFreeModelReason = if (discovery.noFreeModelAvailable) discovery.statusMessage else null,
+            lastDiscoveryResult = discovery,
+            discoveredModels = geminiModels.ifEmpty { it.geminiState.discoveredModels },
+            connectionMessage = discovery.statusMessage,
+            isError = discovery.noFreeModelAvailable,
           ),
       )
+    }
+  }
+
+  fun removeAiProviderKey(provider: AiProviderKind) {
+    viewModelScope.launch {
+      vault.clearAiProviderKey(provider)
+      _uiState.update {
+        it.copy(
+          geminiState =
+            it.geminiState.copy(
+              autoDiscoveredModels = emptyList(),
+              autoSelectedModel = null,
+              fallbackModels = emptyList(),
+              connectionMessage = "${provider.label} key removed from Keystore vault.",
+              isError = false,
+            ),
+        )
+      }
+      showMessage("Removed ${provider.label} API key")
     }
   }
 
@@ -909,15 +1396,11 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       _uiState.update { state ->
         val updatedModels =
           state.geminiState.discoveredModels.map { m ->
-            if (m.id != modelId) {
-              m
-            } else {
-              when (res) {
-                is GeminiGenerationResult.Success -> m
-                is GeminiGenerationResult.Failure ->
-                  if (res.isQuotaExceeded) m.copy(tierStatus = ModelTierStatus.QUOTA_EXHAUSTED)
-                  else m
-              }
+            if (m.id != modelId) m
+            else when (res) {
+              is GeminiGenerationResult.Success -> m
+              is GeminiGenerationResult.Failure ->
+                if (res.isQuotaExceeded) m.copy(tierStatus = ModelTierStatus.QUOTA_EXHAUSTED) else m
             }
           }
         val oldQ = state.geminiState.quotaSnapshot
@@ -962,93 +1445,230 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   fun selectGeneralCodingModel(modelId: String) {
     viewModelScope.launch {
       prefsRepo.setGeneralCodingModel(modelId)
-      showMessage("General Coding Model set to $modelId")
+      showMessage("Coding model switched to $modelId")
     }
   }
 
   fun selectBuildCodingModel(model: DiscoveredGeminiModel) {
     if (!model.isEligibleForBuildRole) {
-      showMessage("${model.displayName} is not eligible for the Gemini Build Coding Model role.")
+      showMessage("${model.displayName} is not eligible for build analysis.")
       return
     }
     viewModelScope.launch {
       prefsRepo.setBuildCodingModel(model.id)
-      showMessage("Gemini Build Coding Model set to ${model.id}")
+      showMessage("Build repair model set to ${model.id}")
     }
   }
-  // endregion
 
-  // region AI Coding Assistant (General Coding Role)
   fun selectAiAction(action: AiCodingAction) {
     _uiState.update { it.copy(aiState = it.aiState.copy(selectedAction = action)) }
   }
 
+  /**
+   * Streams AI coding tokens live into UI state, detects active file being generated,
+   * automatically falls back across free coding models if needed, runs Pre-Apply validation,
+   * and cleanly stops streaming animation upon completion while keeping generated proposals.
+   */
   fun runAiCodingPrompt(instruction: String) {
     val project = _uiState.value.activeProject ?: return
-    val modelId = preferences.value.generalCodingModelId
-    viewModelScope.launch {
-      val apiKey = vault.getGeminiApiKey()
-      if (apiKey.isNullOrBlank()) {
-        _uiState.update {
-          it.copy(
-            aiState =
-              it.aiState.copy(errorMessage = "Configure your Gemini API Key first."),
-          )
-        }
-        return@launch
-      }
-      saveActiveProjectIfDirty()
-      _uiState.update { it.copy(aiState = it.aiState.copy(isRunning = true, errorMessage = null)) }
-      val result =
-        geminiEngine.runGeneralCodingTask(
-          apiKey = apiKey,
-          modelId = modelId,
-          action = _uiState.value.aiState.selectedAction,
-          userInstruction = instruction,
-          project = _uiState.value.activeProject ?: project,
-          activeFilePath = _uiState.value.activeTabPath,
-        )
-      result
-        .onSuccess { aiRes ->
-          _uiState.update { state ->
-            val q = state.geminiState.quotaSnapshot
-            state.copy(
-              aiState = state.aiState.copy(isRunning = false, lastResult = aiRes),
-              geminiState =
-                state.geminiState.copy(
-                  quotaSnapshot =
-                    q.copy(
-                      totalRequests = q.totalRequests + 1,
-                      successfulRequests = q.successfulRequests + 1,
-                      promptTokensUsed = q.promptTokensUsed + aiRes.promptTokens,
-                      outputTokensUsed = q.outputTokensUsed + aiRes.outputTokens,
-                      lastModelId = aiRes.modelUsed,
-                    ),
+    aiCodingJob?.cancel()
+    aiCodingJob =
+      viewModelScope.launch {
+        val provider = _uiState.value.geminiState.activeProvider
+        val apiKey =
+          vault.getAiProviderKey(provider)
+            ?: vault.getAllAiProviderKeys().entries.firstOrNull()?.value
+        if (apiKey.isNullOrBlank()) {
+          _uiState.update {
+            it.copy(
+              aiState =
+                it.aiState.copy(
+                  errorMessage = "Enter your API key in AI Setup first (auto-discovers best free coding model).",
                 ),
             )
           }
+          return@launch
         }
-        .onFailure { err ->
-          _uiState.update { state ->
-            state.copy(
-              aiState = state.aiState.copy(isRunning = false, errorMessage = err.message),
+
+        // Ensure models are discovered automatically if user hadn't refreshed yet
+        if (_uiState.value.geminiState.autoSelectedModel == null &&
+          preferences.value.generalCodingModelId.isBlank()
+        ) {
+          discoverAiProviderModelsInternal(apiKey, provider)
+        }
+
+        val stateSnapshot = _uiState.value.geminiState
+        val candidates =
+          buildList {
+            stateSnapshot.autoSelectedModel?.id?.let { add(it) }
+            preferences.value.generalCodingModelId.takeIf { it.isNotBlank() }?.let { add(it) }
+            stateSnapshot.fallbackModels.forEach { add(it.id) }
+            if (isEmpty()) {
+              stateSnapshot.autoDiscoveredModels
+                .filter { it.isFreeAccessible && it.supportsCodeGeneration }
+                .forEach { add(it.id) }
+            }
+          }.distinct()
+
+        if (candidates.isEmpty()) {
+          _uiState.update {
+            it.copy(
+              aiState =
+                it.aiState.copy(
+                  errorMessage =
+                    stateSnapshot.noFreeModelReason
+                      ?: "No verified free coding model is available for this provider key.",
+                ),
             )
           }
+          return@launch
         }
+
+        saveActiveProjectIfDirty()
+        val action = _uiState.value.aiState.selectedAction
+        _uiState.update {
+          it.copy(
+            aiState =
+              it.aiState.copy(
+                isRunning = true,
+                isStreamingActive = true,
+                streamingBuffer = "",
+                streamingFilePath = null,
+                streamingStageLabel = "Analyzing project & generating code...",
+                errorMessage = null,
+              ),
+          )
+        }
+
+        speakIfVoiceEnabled("Generating code for ${action.label}")
+
+        val res =
+          geminiEngine.runStreamingCodingTask(
+            provider = provider,
+            apiKey = apiKey,
+            candidateModelIds = candidates,
+            customBaseUrl = preferences.value.customOpenAiBaseUrl,
+            action = action,
+            userInstruction = instruction,
+            project = _uiState.value.activeProject ?: project,
+            activeFilePath = _uiState.value.activeTabPath,
+            onStreamChunk = { partial, detectedFile ->
+              _uiState.update { s ->
+                s.copy(
+                  aiState =
+                    s.aiState.copy(
+                      streamingBuffer = partial,
+                      streamingFilePath = detectedFile ?: s.aiState.streamingFilePath,
+                      streamingStageLabel =
+                        if (detectedFile != null) "Writing $detectedFile..."
+                        else "Streaming response...",
+                    ),
+                )
+              }
+            },
+          )
+
+        res
+          .onSuccess { aiRes ->
+            _uiState.update { state ->
+              val q = state.geminiState.quotaSnapshot
+              state.copy(
+                aiState =
+                  state.aiState.copy(
+                    isRunning = false,
+                    isStreamingActive = false,
+                    streamingStageLabel = "",
+                    lastResult = aiRes,
+                  ),
+                geminiState =
+                  state.geminiState.copy(
+                    quotaSnapshot =
+                      q.copy(
+                        totalRequests = q.totalRequests + 1,
+                        successfulRequests = q.successfulRequests + 1,
+                        promptTokensUsed = q.promptTokensUsed + aiRes.promptTokens,
+                        outputTokensUsed = q.outputTokensUsed + aiRes.outputTokens,
+                        lastModelId = aiRes.modelUsed,
+                      ),
+                  ),
+              )
+            }
+            if (preferences.value.buildNotificationsEnabled && aiRes.proposedChanges.isNotEmpty()) {
+              BuildNotificationHelper.notifyAiCodingCompleted(
+                getApplication(),
+                aiRes.proposedChanges.size,
+              )
+            }
+            speakIfVoiceEnabled(
+              aiRes.explanationMarkdown.ifBlank {
+                "Code generation complete with ${aiRes.proposedChanges.size} file changes."
+              },
+            )
+          }
+          .onFailure { err ->
+            _uiState.update { state ->
+              state.copy(
+                aiState =
+                  state.aiState.copy(
+                    isRunning = false,
+                    isStreamingActive = false,
+                    streamingStageLabel = "",
+                    errorMessage = err.message,
+                  ),
+              )
+            }
+            speakIfVoiceEnabled("Code generation failed: ${err.message}")
+          }
+      }
+  }
+
+  fun cancelAiStreaming() {
+    aiCodingJob?.cancel()
+    _uiState.update {
+      it.copy(
+        aiState =
+          it.aiState.copy(
+            isRunning = false,
+            isStreamingActive = false,
+            streamingStageLabel = "Stopped by user",
+          ),
+      )
     }
   }
 
   fun applyProposedChanges(changes: List<ProposedFileChange>, clearAiResult: Boolean = true) {
     viewModelScope.launch {
       val project = _uiState.value.activeProject ?: return@launch
+      if (changes.isEmpty()) return@launch
+
+      // 1. Automatic pre-apply backup (Requirement 9)
+      val previousSnapshot = project.files
+      val backupZip = projectRepo.createProjectBackupZip(project, "pre_ai_apply")
+      ideV2Dao.insertBackup(
+        ProjectBackupEntity(
+          projectId = project.id,
+          projectName = project.name,
+          label = "Auto-backup before AI apply",
+          backupZipPath = backupZip.absolutePath,
+          fileCount = project.files.size,
+          sizeBytes = backupZip.length(),
+          isAutoBackup = true,
+        ),
+      )
+
+      // 2. Apply NEW / MODIFIED / DELETED changes
       val fileMap = project.files.associateBy { it.relativePath }.toMutableMap()
       for (change in changes) {
-        fileMap[change.relativePath] =
-          ProjectFile(
-            relativePath = change.relativePath,
-            content = change.proposedContent,
-            isAutoManaged = false,
-          )
+        if (change.kind == ChangeKind.DELETED) {
+          fileMap.remove(change.relativePath)
+        } else {
+          fileMap[change.relativePath] =
+            ProjectFile(
+              relativePath = change.relativePath,
+              content = change.proposedContent,
+              isAutoManaged = false,
+            )
+        }
       }
       var updatedProject =
         project.copy(files = fileMap.values.sortedBy { it.relativePath })
@@ -1058,31 +1678,50 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       projectRepo.saveProject(updatedProject)
 
       _uiState.update { state ->
+        val deletedSet = changes.filter { it.kind == ChangeKind.DELETED }.map { it.relativePath }.toSet()
         val updatedTabs =
-          state.openTabs.map { tab ->
-            val applied = changes.firstOrNull { it.relativePath == tab.relativePath }
-            if (applied != null) {
-              val f = ProjectFile(applied.relativePath, applied.proposedContent)
-              tab.copy(
-                content = applied.proposedContent,
-                isDirty = false,
-                undoStack = (tab.undoStack + tab.content).takeLast(40),
-                redoStack = emptyList(),
-                diagnostics = ProjectScaffolder.analyzeFile(f),
-              )
-            } else {
-              tab
+          state.openTabs
+            .filterNot { it.relativePath in deletedSet }
+            .map { tab ->
+              val applied = changes.firstOrNull { it.relativePath == tab.relativePath }
+              if (applied != null) {
+                val f = ProjectFile(applied.relativePath, applied.proposedContent)
+                tab.copy(
+                  content = applied.proposedContent,
+                  isDirty = false,
+                  undoStack = (tab.undoStack + tab.content).takeLast(50),
+                  redoStack = emptyList(),
+                  diagnostics = ProjectScaffolder.analyzeFile(f),
+                )
+              } else {
+                tab
+              }
             }
-          }
         state.copy(
           activeProject = updatedProject,
           openTabs = updatedTabs,
+          lastPreAiFilesSnapshot = previousSnapshot,
           aiState =
-            if (clearAiResult) state.aiState.copy(lastResult = null) else state.aiState,
+            state.aiState.copy(
+              lastResult = if (clearAiResult) null else state.aiState.lastResult,
+              canUndoLastAiApply = true,
+            ),
         )
       }
-      changes.firstOrNull()?.let { openFileTab(it.relativePath) }
-      showMessage("Applied ${changes.size} file change(s)")
+      refreshInsights(updatedProject)
+      changes.firstOrNull { it.kind != ChangeKind.DELETED }?.let { openFileTab(it.relativePath) }
+      showMessage("Applied ${changes.size} file change(s) (backup saved)")
+    }
+  }
+
+  fun undoLastAiAppliedChanges() {
+    val snapshot = _uiState.value.lastPreAiFilesSnapshot ?: return
+    val current = _uiState.value.activeProject ?: return
+    viewModelScope.launch {
+      val restored = current.copy(files = snapshot)
+      projectRepo.saveProject(restored)
+      openProjectInEditor(restored)
+      showMessage("Reverted AI changes back to pre-apply snapshot")
     }
   }
 
@@ -1091,7 +1730,31 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   }
   // endregion
 
-  // region GitHub Cloud APK Build & Error Fixing (Build Coding Role)
+  // region AI Voice Controls
+  fun speakText(text: String) {
+    val prefs = preferences.value
+    voiceManager.speak(text, prefs.aiVoiceName, prefs.aiVoiceSpeed, prefs.aiVoiceVolume)
+  }
+
+  fun stopSpeaking() {
+    voiceManager.stop()
+  }
+
+  private fun speakIfVoiceEnabled(text: String) {
+    val prefs = preferences.value
+    if (prefs.aiVoiceEnabled) {
+      voiceManager.speak(text, prefs.aiVoiceName, prefs.aiVoiceSpeed, prefs.aiVoiceVolume)
+    }
+  }
+  // endregion
+
+  // region GitHub Cloud APK Build (Manual Mode Always Independent of AI!) & Error Center
+  fun setSelectedBuildType(buildType: String) {
+    _uiState.update {
+      it.copy(buildState = it.buildState.copy(selectedBuildType = buildType.lowercase()))
+    }
+  }
+
   fun runAndBuildApk(skipAiPrepCheck: Boolean = false) {
     buildMonitorJob?.cancel()
     buildMonitorJob =
@@ -1108,7 +1771,11 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           _uiState.update { it.copy(activeProject = project) }
         }
 
-        // 1. Validate project structure & static diagnostics
+        val buildType =
+          _uiState.value.buildState.selectedBuildType.ifBlank { preferences.value.defaultBuildType }
+        val startedAtMs = System.currentTimeMillis()
+
+        // 1. Validate project structure & static diagnostics (works offline without AI!)
         val validationErrors = ProjectScaffolder.validateProject(project)
         if (validationErrors.isNotEmpty()) {
           _uiState.update {
@@ -1116,6 +1783,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               buildState =
                 BuildWorkflowState(
                   isBuilding = false,
+                  selectedBuildType = buildType,
                   statusBanner = "Project Validation Failed",
                   errorMessage = validationErrors.joinToString("\n"),
                 ),
@@ -1124,43 +1792,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           return@launch
         }
 
-        // 2. Enforce Requirement 6: Check Gemini Build Coding Model eligibility
-        val buildModelRes =
-          geminiEngine.validateBuildModelEligibility(
-            selectedBuildModelId = preferences.value.buildCodingModelId,
-            discoveredModels = _uiState.value.geminiState.discoveredModels,
-          )
-        val buildModel =
-          buildModelRes.getOrElse { err ->
-            _uiState.update {
-              it.copy(
-                buildState =
-                  BuildWorkflowState(
-                    isBuilding = false,
-                    statusBanner = "Build Stopped: Gemini Build Coding Model Required",
-                    errorMessage = err.message,
-                  ),
-              )
-            }
-            return@launch
-          }
-
-        val apiKey = vault.getGeminiApiKey()
-        if (apiKey.isNullOrBlank()) {
-          _uiState.update {
-            it.copy(
-              buildState =
-                BuildWorkflowState(
-                  isBuilding = false,
-                  statusBanner = "Gemini API Key Missing",
-                  errorMessage = "Configure your Gemini API Key before running build preparation.",
-                ),
-            )
-          }
-          return@launch
-        }
-
-        // 3. Load encrypted GitHub Configuration
+        // 2. Load encrypted GitHub Configuration (Required for GitHub-only build system)
         val ghConfig = vault.getGitHubConfig()
         if (ghConfig == null || !ghConfig.isComplete) {
           _uiState.update {
@@ -1168,6 +1800,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               buildState =
                 BuildWorkflowState(
                   isBuilding = false,
+                  selectedBuildType = buildType,
                   statusBanner = "GitHub Configuration Required",
                   errorMessage =
                     "Go to Settings -> GitHub Configuration -> CHANGE CONFIGURATION to connect your repository and workflow.",
@@ -1177,43 +1810,77 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           return@launch
         }
 
-        // 4. Gemini Build Coding Model Pre-Build Preparation
-        if (!skipAiPrepCheck) {
-          _uiState.update {
-            it.copy(
-              buildState =
-                BuildWorkflowState(
-                  isBuilding = true,
-                  statusBanner = "Gemini Build Model (${buildModel.id}) analyzing project...",
-                  stages = BuildMonitorStages(uploadStatus = StageState.IDLE),
-                ),
-            )
-          }
-          val prepRes = geminiEngine.prepareAndValidateBuildWithBuildModel(apiKey, buildModel, project)
-          val prep = prepRes.getOrNull()
-          if (prep != null && prep.proposedChanges.isNotEmpty()) {
+        // 3. OPTIONAL AI Pre-Build Check (ONLY if user explicitly enabled AI-assisted builds AND key exists)
+        if (!skipAiPrepCheck && preferences.value.aiAssistBuildsEnabled) {
+          val apiKey = vault.getGeminiApiKey()
+          val buildModel =
+            geminiEngine
+              .validateBuildModelEligibility(
+                preferences.value.buildCodingModelId,
+                _uiState.value.geminiState.discoveredModels,
+              )
+              .getOrNull()
+          if (!apiKey.isNullOrBlank() && buildModel != null) {
             _uiState.update {
               it.copy(
                 buildState =
                   BuildWorkflowState(
-                    isBuilding = false,
-                    statusBanner = "Build Preparation: Approval Required",
-                    pendingPreBuildPrep = prep.proposedChanges,
-                    pendingPreBuildExplanation = prep.explanationMarkdown,
+                    isBuilding = true,
+                    selectedBuildType = buildType,
+                    buildStartedAtMs = startedAtMs,
+                    statusBanner = "Optional AI pre-check (${buildModel.id})...",
+                    stages = BuildMonitorStages(uploadStatus = StageState.IDLE),
                   ),
               )
             }
-            return@launch
+            val prep =
+              geminiEngine.prepareAndValidateBuildWithBuildModel(apiKey, buildModel, project).getOrNull()
+            if (prep != null && prep.proposedChanges.isNotEmpty()) {
+              _uiState.update {
+                it.copy(
+                  buildState =
+                    BuildWorkflowState(
+                      isBuilding = false,
+                      selectedBuildType = buildType,
+                      statusBanner = "AI Pre-Build Review: Approval Optional",
+                      pendingPreBuildPrep = prep.proposedChanges,
+                      pendingPreBuildExplanation = prep.explanationMarkdown,
+                    ),
+                )
+              }
+              return@launch
+            }
           }
         }
 
-        // 5. Upload project to GitHub Repository URI
+        // 4. Ensure workflow supports dynamic SDK install + build_type if possible
+        githubClient.ensureRepoAndWorkflowReady(
+          token = ghConfig.personalAccessToken,
+          owner = ghConfig.repositoryOwner,
+          repo = ghConfig.repositoryName,
+          branch = ghConfig.branchName,
+          workflowFileName = ghConfig.workflowIdentifier,
+          workflowYaml =
+            ProjectScaffolder.generateGitHubActionsWorkflowYaml(
+              defaultCompileSdk = project.compileSdk,
+              defaultGradleVersion = project.gradleVersion,
+            ),
+          forceUpdate = false,
+        )
+
+        if (preferences.value.buildNotificationsEnabled) {
+          BuildNotificationHelper.notifyBuildStarted(getApplication(), project.name, buildType)
+        }
+
+        // 5. Upload project (including binary PNG launcher icons & assets) to GitHub
         _uiState.update {
           it.copy(
             buildState =
               BuildWorkflowState(
                 isBuilding = true,
-                statusBanner = "Uploading ${project.files.size} project files to GitHub...",
+                selectedBuildType = buildType,
+                buildStartedAtMs = startedAtMs,
+                statusBanner = "Uploading ${project.files.size} files to ${ghConfig.repositoryOwner}/${ghConfig.repositoryName}...",
                 stages = BuildMonitorStages(uploadStatus = StageState.IN_PROGRESS),
               ),
           )
@@ -1222,7 +1889,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           githubClient.uploadProjectCommit(
             config = ghConfig,
             files = project.files,
-            commitMessage = "Nebula IDE build: ${project.name} v${project.versionName}",
+            commitMessage = "Nebula IDE 2.0 ($buildType): ${project.name} v${project.versionName}",
           )
         if (commitRes.isFailure) {
           _uiState.update {
@@ -1230,6 +1897,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               buildState =
                 BuildWorkflowState(
                   isBuilding = false,
+                  selectedBuildType = buildType,
                   statusBanner = "Repository Upload Failed",
                   errorMessage = commitRes.exceptionOrNull()?.message,
                   stages = BuildMonitorStages(uploadStatus = StageState.FAILED),
@@ -1239,13 +1907,13 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           return@launch
         }
 
-        // 6. Trigger GitHub Actions Workflow
+        // 6. Trigger GitHub Actions Workflow with dynamic compileSdk & build_type
         val dispatchTime = System.currentTimeMillis()
         _uiState.update {
           it.copy(
             buildState =
               it.buildState.copy(
-                statusBanner = "Triggering GitHub Actions workflow...",
+                statusBanner = "Triggering GitHub Actions (${buildType.uppercase()}, API ${project.compileSdk})...",
                 stages =
                   BuildMonitorStages(
                     uploadStatus = StageState.COMPLETED,
@@ -1254,13 +1922,20 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               ),
           )
         }
-        val dispatchRes = githubClient.triggerWorkflowDispatch(ghConfig, project.name)
+        val dispatchRes =
+          githubClient.triggerWorkflowDispatch(
+            config = ghConfig,
+            projectName = project.name,
+            compileSdk = project.compileSdk,
+            buildType = buildType,
+          )
         if (dispatchRes.isFailure) {
           _uiState.update {
             it.copy(
               buildState =
                 BuildWorkflowState(
                   isBuilding = false,
+                  selectedBuildType = buildType,
                   statusBanner = "Workflow Dispatch Failed",
                   errorMessage = dispatchRes.exceptionOrNull()?.message,
                   stages =
@@ -1274,10 +1949,10 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           return@launch
         }
 
-        // 7. Locate newly created run ID & poll real status
+        // 7. Locate run ID & poll real Actions steps
         var runId = 0L
         var attempts = 0
-        while (runId == 0L && attempts < 18) {
+        while (runId == 0L && attempts < 20) {
           delay(3000L)
           attempts++
           val runSnap = githubClient.findLatestWorkflowRun(ghConfig, dispatchTime).getOrNull()
@@ -1289,7 +1964,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                 buildState =
                   it.buildState.copy(
                     statusBanner =
-                      "Workflow #${runSnap.runId}: ${runSnap.status} ${mapped.activeStepName}",
+                      "Run #${runSnap.runId}: ${runSnap.status} ${mapped.activeStepName}",
                     stages = mapped,
                   ),
               )
@@ -1305,7 +1980,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                   isBuilding = false,
                   statusBanner = "Workflow Run Not Detected",
                   errorMessage =
-                    "GitHub Actions run was dispatched, but no active run appeared within 54s. Check your repository Actions tab.",
+                    "GitHub Actions dispatch succeeded, but no active run appeared within 60s. Check your Actions tab.",
                 ),
             )
           }
@@ -1315,7 +1990,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         val pollIntervalMs = (preferences.value.autoPollBuildSeconds.coerceIn(3, 30) * 1000L)
         var finalSnapshot = githubClient.getWorkflowRunDetails(ghConfig, runId).getOrNull()
         var pollCount = 0
-        while (finalSnapshot != null && finalSnapshot.status != "completed" && pollCount < 140) {
+        while (finalSnapshot != null && finalSnapshot.status != "completed" && pollCount < 160) {
           delay(pollIntervalMs)
           pollCount++
           finalSnapshot =
@@ -1327,11 +2002,8 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               buildState =
                 it.buildState.copy(
                   statusBanner =
-                    if (mapped.activeStepName.isNotBlank()) {
-                      "Running: ${mapped.activeStepName}"
-                    } else {
-                      "GitHub Actions: ${finalSnapshot.status}"
-                    },
+                    if (mapped.activeStepName.isNotBlank()) "Running: ${mapped.activeStepName}"
+                    else "GitHub Actions: ${finalSnapshot.status}",
                   stages = mapped,
                 ),
             )
@@ -1352,9 +2024,12 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           return@launch
         }
 
-        // 8. Fetch real logs & artifacts on completion
+        // 8. Fetch complete build logs, parse errors, and retrieve artifacts
+        val completedAtMs = System.currentTimeMillis()
+        val durationMs = (completedAtMs - startedAtMs).coerceAtLeast(0L)
         val succeeded = finalSnapshot.conclusion == "success"
         val logs = githubClient.fetchRunLogs(ghConfig, runId).getOrElse { "" }
+        val parsedErrors = if (!succeeded) BuildLogParser.parseBuildLogs(logs) else emptyList()
         val artifacts =
           if (succeeded) {
             githubClient.fetchRunArtifacts(ghConfig, runId, finalSnapshot.htmlUrl).getOrDefault(emptyList())
@@ -1372,11 +2047,13 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               config = ghConfig,
               artifactId = apkArtifact.artifactId,
               outputDir = outDir,
-              preferredFileName = "${project.name}-${project.versionName}.apk",
+              preferredFileName = "${project.name}-${project.versionName}-$buildType.apk",
             )
           downloadedLocalPath = dl.getOrNull()?.absolutePath
+          downloadedLocalPath?.let { inspectDownloadedApk(File(it)) }
         }
 
+        val repoFull = "${ghConfig.repositoryOwner}/${ghConfig.repositoryName}"
         val historyId =
           buildHistoryDao.insertBuild(
             BuildHistoryEntity(
@@ -1392,7 +2069,15 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               artifactSizeBytes = apkArtifact?.sizeInBytes ?: 0L,
               localApkPath = downloadedLocalPath.orEmpty(),
               webRunUrl = finalSnapshot.htmlUrl,
-              logSummary = logs.takeLast(8000),
+              logSummary = logs.takeLast(12000),
+              buildType = buildType,
+              buildVariant = buildType,
+              githubRepoFullName = repoFull,
+              workflowName = ghConfig.workflowIdentifier,
+              startedAtMs = startedAtMs,
+              completedAtMs = completedAtMs,
+              durationMs = durationMs,
+              parsedErrorsJson = BuildLogParser.toJson(parsedErrors),
             ),
           )
 
@@ -1410,6 +2095,14 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             localApkFilePath = downloadedLocalPath,
             webRunUrl = finalSnapshot.htmlUrl,
             buildLogs = logs,
+            buildType = buildType,
+            buildVariant = buildType,
+            githubRepoFullName = repoFull,
+            workflowName = ghConfig.workflowIdentifier,
+            startedAtMs = startedAtMs,
+            completedAtMs = completedAtMs,
+            durationMs = durationMs,
+            parsedErrors = parsedErrors,
           )
 
         _uiState.update {
@@ -1417,13 +2110,20 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             buildState =
               BuildWorkflowState(
                 isBuilding = false,
+                selectedBuildType = buildType,
+                buildStartedAtMs = startedAtMs,
                 statusBanner =
                   if (succeeded) "BUILD SUCCESSFUL" else "Build Failed (${finalSnapshot.conclusion})",
                 stages = finalStages,
                 latestResult = resultSummary,
                 errorMessage =
-                  if (!succeeded) "GitHub Actions build failed. Use Gemini Build Model to inspect logs and propose fixes."
-                  else null,
+                  if (!succeeded) {
+                    parsedErrors.firstOrNull()?.let { first ->
+                      "${first.category.label}: ${first.message}"
+                    } ?: "GitHub Actions build failed. Inspect Error Center or trigger AI repair."
+                  } else {
+                    null
+                  },
               ),
           )
         }
@@ -1434,10 +2134,14 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             projectName = project.name,
             succeeded = succeeded,
             detail =
-              if (succeeded) "APK artifact ready for download"
-              else "Build failed (${finalSnapshot.conclusion})",
+              if (succeeded) "APK ready (${buildType.uppercase()})"
+              else "Build failed (${parsedErrors.size} parsed error(s))",
           )
         }
+        speakIfVoiceEnabled(
+          if (succeeded) "Build succeeded for ${project.name}. APK artifact is ready."
+          else "Build failed for ${project.name}. ${parsedErrors.firstOrNull()?.message ?: ""}",
+        )
       }
   }
 
@@ -1488,19 +2192,15 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     val project = _uiState.value.activeProject ?: return
     val logs = _uiState.value.buildState.latestResult?.buildLogs.orEmpty()
     viewModelScope.launch {
-      val buildModelRes =
-        geminiEngine.validateBuildModelEligibility(
-          selectedBuildModelId = preferences.value.buildCodingModelId,
-          discoveredModels = _uiState.value.geminiState.discoveredModels,
-        )
-      val buildModel =
-        buildModelRes.getOrElse { err ->
-          showMessage(err.message ?: "Eligible Gemini Build Coding Model required.")
-          return@launch
-        }
-      val apiKey = vault.getGeminiApiKey()
-      if (apiKey.isNullOrBlank()) {
-        showMessage("Gemini API key required.")
+      val provider = _uiState.value.geminiState.activeProvider
+      val key =
+        vault.getAiProviderKey(provider) ?: vault.getAllAiProviderKeys().entries.firstOrNull()?.value
+      val modelId =
+        _uiState.value.geminiState.autoSelectedModel?.id
+          ?: preferences.value.buildCodingModelId.ifBlank { preferences.value.generalCodingModelId }
+
+      if (key.isNullOrBlank() || modelId.isBlank()) {
+        showMessage("Configure an AI API key in AI Studio to use optional AI Error Repair.")
         return@launch
       }
 
@@ -1508,9 +2208,11 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         it.copy(buildState = it.buildState.copy(isAnalyzingFailure = true, errorMessage = null))
       }
       val analysisRes =
-        geminiEngine.analyzeBuildFailureAndProposeFixes(
-          apiKey = apiKey,
-          buildModel = buildModel,
+        geminiEngine.analyzeBuildFailureWithProvider(
+          provider = provider,
+          apiKey = key,
+          modelId = modelId,
+          customBaseUrl = preferences.value.customOpenAiBaseUrl,
           project = project,
           buildLogs = logs.ifBlank { "No log archive returned from GitHub Actions." },
         )
@@ -1526,6 +2228,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                 ),
             )
           }
+          speakIfVoiceEnabled("Proposed ${res.proposedChanges.size} build fixes. Review before rebuilding.")
         }
         .onFailure { err ->
           _uiState.update {
@@ -1584,7 +2287,10 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         return@launch
       }
       _uiState.update {
-        it.copy(buildState = it.buildState.copy(isDownloadingArtifactId = artifactId))
+        it.copy(
+          buildState =
+            it.buildState.copy(isDownloadingArtifactId = artifactId, downloadProgress = 0.05f),
+        )
       }
       val outDir = File(getApplication<Application>().filesDir, "apks")
       val res =
@@ -1593,10 +2299,16 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           artifactId = artifactId,
           outputDir = outDir,
           preferredFileName = preferredName,
+          onProgress = { prog ->
+            _uiState.update { s ->
+              s.copy(buildState = s.buildState.copy(downloadProgress = prog))
+            }
+          },
         )
       res
         .onSuccess { file ->
           buildHistoryDao.updateLocalApkPath(historyId, file.absolutePath)
+          inspectDownloadedApk(file)
           _uiState.update { state ->
             val updatedLatest =
               if (state.buildState.latestResult?.historyId == historyId) {
@@ -1608,6 +2320,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               buildState =
                 state.buildState.copy(
                   isDownloadingArtifactId = null,
+                  downloadProgress = 1f,
                   latestResult = updatedLatest,
                 ),
             )
@@ -1617,7 +2330,10 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         }
         .onFailure { err ->
           _uiState.update {
-            it.copy(buildState = it.buildState.copy(isDownloadingArtifactId = null))
+            it.copy(
+              buildState =
+                it.buildState.copy(isDownloadingArtifactId = null, downloadProgress = 0f),
+            )
           }
           showMessage("Download failed: ${err.message}")
         }
@@ -1629,30 +2345,84 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   }
   // endregion
 
-  // region Settings
+  // region Settings & Security
   fun updateEditorSettings(
     fontSizeSp: Int,
     autoIndent: Boolean,
     showLineNumbers: Boolean,
     wordWrap: Boolean,
     tabSize: Int,
+    fontOption: EditorFontOption? = null,
+    syntaxThemePreset: SyntaxThemePreset? = null,
+    autoSaveEnabled: Boolean? = null,
+    autoSaveIntervalSeconds: Int? = null,
+    codeFoldingEnabled: Boolean? = null,
   ) {
     viewModelScope.launch {
-      prefsRepo.updateEditorSettings(fontSizeSp, autoIndent, showLineNumbers, wordWrap, tabSize)
+      prefsRepo.updateEditorSettings(
+        fontSizeSp,
+        autoIndent,
+        showLineNumbers,
+        wordWrap,
+        tabSize,
+        fontOption,
+        syntaxThemePreset,
+        autoSaveEnabled,
+        autoSaveIntervalSeconds,
+        codeFoldingEnabled,
+      )
     }
   }
 
-  fun updateThemeSettings(accentTheme: NeonAccentTheme, glassOpacityPercent: Int) {
-    viewModelScope.launch { prefsRepo.updateThemeSettings(accentTheme, glassOpacityPercent) }
+  fun updateThemeSettings(
+    accentTheme: NeonAccentTheme,
+    glassOpacityPercent: Int,
+    themeMode: AppThemeMode? = null,
+  ) {
+    viewModelScope.launch {
+      prefsRepo.updateThemeSettings(accentTheme, glassOpacityPercent, themeMode)
+    }
   }
 
   fun updateBuildAndNotificationSettings(
     pollSeconds: Int,
     autoDownloadApk: Boolean,
     notificationsEnabled: Boolean,
+    aiAssistBuildsEnabled: Boolean? = null,
+    defaultBuildType: String? = null,
   ) {
     viewModelScope.launch {
-      prefsRepo.updateBuildAndNotificationSettings(pollSeconds, autoDownloadApk, notificationsEnabled)
+      prefsRepo.updateBuildAndNotificationSettings(
+        pollSeconds,
+        autoDownloadApk,
+        notificationsEnabled,
+        aiAssistBuildsEnabled,
+        defaultBuildType,
+      )
+    }
+  }
+
+  fun updateVoiceSettings(enabled: Boolean, voiceName: String, speed: Float, volume: Float) {
+    viewModelScope.launch {
+      prefsRepo.updateVoiceSettings(enabled, voiceName, speed, volume)
+    }
+  }
+
+  fun updateCustomOpenAiEndpoint(baseUrl: String, modelHint: String) {
+    viewModelScope.launch { prefsRepo.updateCustomOpenAiEndpoint(baseUrl, modelHint) }
+  }
+
+  fun saveReleaseSigningConfig(config: ReleaseSigningConfig) {
+    viewModelScope.launch {
+      vault.saveReleaseSigningConfig(config)
+      showMessage("Release signing keystore saved in Keystore vault")
+    }
+  }
+
+  fun clearReleaseSigningConfig() {
+    viewModelScope.launch {
+      vault.clearReleaseSigningConfig()
+      showMessage("Cleared release signing credentials")
     }
   }
 
@@ -1660,10 +2430,11 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch {
       vault.clearGitHubConfig()
       vault.clearGeminiApiKey()
+      vault.clearReleaseSigningConfig()
       _uiState.update {
         it.copy(
           geminiState = GeminiSetupState(),
-          snackbarMessage = "Cleared encrypted GitHub & Gemini credentials from Keystore vault",
+          snackbarMessage = "Cleared all encrypted secrets from Keystore vault",
         )
       }
     }

@@ -1,5 +1,12 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.animateColor
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -8,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -15,461 +23,817 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
-import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.ai.AiCodeValidator
 import com.example.ai.AiCodingAction
-import com.example.ai.DiscoveredGeminiModel
-import com.example.ai.ModelTierStatus
+import com.example.ai.ChangeKind
+import com.example.ai.DiffLineType
 import com.example.ai.ProposedFileChange
+import com.example.ai.VoiceOption
 import com.example.data.prefs.IdePreferences
+import com.example.project.AndroidProject
+import com.example.security.AiProviderKind
 import com.example.ui.components.GlassSurfaceCard
-import com.example.ui.theme.AmberWarning
-import com.example.ui.theme.CoralError
-import com.example.ui.theme.CyberCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalNebulaGlass
 import com.example.ui.theme.NeonGreen
-import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.TextMuted
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
 import com.example.viewmodel.AiAssistantState
 import com.example.viewmodel.GeminiSetupState
 
 @Composable
 fun AiEngineScreen(
   hasGeminiKey: Boolean,
+  configuredProviders: Set<AiProviderKind>,
   prefs: IdePreferences,
+  activeProject: AndroidProject?,
   geminiState: GeminiSetupState,
   aiState: AiAssistantState,
   activeFilePath: String?,
-  onTestAndSaveKey: (String, Boolean) -> Unit,
+  availableVoices: List<VoiceOption>,
+  isVoiceSpeaking: Boolean,
+  onConnectAiKeyAuto: (key: String, providerOverride: AiProviderKind?, save: Boolean) -> Unit,
+  onRemoveProviderKey: (AiProviderKind) -> Unit,
   onRefreshModels: () -> Unit,
-  onProbeModelQuota: (String) -> Unit,
-  onSelectGeneralModel: (String) -> Unit,
-  onSelectBuildModel: (DiscoveredGeminiModel) -> Unit,
   onSelectAction: (AiCodingAction) -> Unit,
   onRunAiCoding: (String) -> Unit,
+  onCancelStreaming: () -> Unit,
   onApplyProposedChanges: (List<ProposedFileChange>) -> Unit,
+  onUndoLastAiApply: () -> Unit,
   onDiscardProposals: () -> Unit,
+  onUpdateVoiceSettings: (Boolean, String, Float, Float) -> Unit,
+  onSpeakText: (String) -> Unit,
+  onStopSpeaking: () -> Unit,
+  onUpdateCustomOpenAiUrl: (String, String) -> Unit,
   initialSubTab: Int = 0,
 ) {
   var selectedSubTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab) }
   val glass = LocalNebulaGlass.current
 
   Column(modifier = Modifier.fillMaxSize()) {
-    TabRow(selectedTabIndex = selectedSubTab, containerColor = ObsidianBg.copy(alpha = 0.85f)) {
+    TabRow(selectedTabIndex = selectedSubTab, containerColor = glass.surfaceBg.copy(alpha = 0.88f)) {
       Tab(
         selected = selectedSubTab == 0,
         onClick = { selectedSubTab = 0 },
         text = { Text("AI Coding Studio") },
+        modifier = Modifier.testTag("ai_studio_tab"),
       )
       Tab(
         selected = selectedSubTab == 1,
         onClick = { selectedSubTab = 1 },
-        text = { Text("Gemini Models & API") },
+        text = { Text("API & Auto-Discovery") },
+        modifier = Modifier.testTag("ai_setup_tab"),
       )
     }
 
     if (selectedSubTab == 0) {
-      AiCodingTab(
+      AiCodingStudioTab(
         prefs = prefs,
+        activeProject = activeProject,
+        geminiState = geminiState,
         aiState = aiState,
         activeFilePath = activeFilePath,
+        availableVoices = availableVoices,
+        isVoiceSpeaking = isVoiceSpeaking,
+        onOpenSetupTab = { selectedSubTab = 1 },
         onSelectAction = onSelectAction,
         onRunAiCoding = onRunAiCoding,
+        onCancelStreaming = onCancelStreaming,
         onApplyProposedChanges = onApplyProposedChanges,
+        onUndoLastAiApply = onUndoLastAiApply,
         onDiscardProposals = onDiscardProposals,
+        onUpdateVoiceSettings = onUpdateVoiceSettings,
+        onSpeakText = onSpeakText,
+        onStopSpeaking = onStopSpeaking,
       )
     } else {
-      GeminiModelManagerTab(
-        hasGeminiKey = hasGeminiKey,
+      AiAutoDiscoveryTab(
+        hasAnyKey = hasGeminiKey || configuredProviders.isNotEmpty(),
+        configuredProviders = configuredProviders,
         prefs = prefs,
         geminiState = geminiState,
-        onTestAndSaveKey = onTestAndSaveKey,
+        onConnectAiKeyAuto = onConnectAiKeyAuto,
+        onRemoveProviderKey = onRemoveProviderKey,
         onRefreshModels = onRefreshModels,
-        onProbeModelQuota = onProbeModelQuota,
-        onSelectGeneralModel = onSelectGeneralModel,
-        onSelectBuildModel = onSelectBuildModel,
+        onUpdateCustomOpenAiUrl = onUpdateCustomOpenAiUrl,
       )
     }
   }
 }
 
 @Composable
-private fun AiCodingTab(
+private fun AiCodingStudioTab(
   prefs: IdePreferences,
+  activeProject: AndroidProject?,
+  geminiState: GeminiSetupState,
   aiState: AiAssistantState,
   activeFilePath: String?,
+  availableVoices: List<VoiceOption>,
+  isVoiceSpeaking: Boolean,
+  onOpenSetupTab: () -> Unit,
   onSelectAction: (AiCodingAction) -> Unit,
   onRunAiCoding: (String) -> Unit,
+  onCancelStreaming: () -> Unit,
   onApplyProposedChanges: (List<ProposedFileChange>) -> Unit,
+  onUndoLastAiApply: () -> Unit,
   onDiscardProposals: () -> Unit,
+  onUpdateVoiceSettings: (Boolean, String, Float, Float) -> Unit,
+  onSpeakText: (String) -> Unit,
+  onStopSpeaking: () -> Unit,
 ) {
   val glass = LocalNebulaGlass.current
   var promptInput by remember { mutableStateOf("") }
+  var showVoicePanel by remember { mutableStateOf(false) }
 
   LazyColumn(
-    modifier = Modifier.fillMaxSize().padding(14.dp),
+    modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    item {
-      GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          Text("ACTIVE GEMINI ROLE ASSIGNMENT", style = MaterialTheme.typography.labelMedium, color = glass.secondaryNeon)
-          Text(
-            "General Coding Model: ${prefs.generalCodingModelId.ifBlank { "Not Selected" }}",
-            style = MaterialTheme.typography.bodyMedium,
-            color = TextPrimary,
-          )
-          Text(
-            "Build Coding Model (Reserved for Builds/Fixes): ${prefs.buildCodingModelId.ifBlank { "Not Selected" }}",
-            style = MaterialTheme.typography.labelSmall,
-            color = if (prefs.buildCodingModelId.isNotBlank()) NeonGreen else AmberWarning,
-          )
-          Text(
-            "Context File: ${activeFilePath ?: "Project-wide"}",
-            style = MaterialTheme.typography.labelSmall,
-            color = TextMuted,
-          )
-        }
-      }
-    }
-
-    item {
-      Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-      ) {
-        AiCodingAction.entries.forEach { action ->
-          FilterChip(
-            selected = aiState.selectedAction == action,
-            onClick = { onSelectAction(action) },
-            label = { Text(action.label) },
-          )
-        }
-      }
-    }
-
+    // 1. Prompt Input & Auto-Discovered Model Status
     item {
       GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          Text(aiState.selectedAction.description, style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
-          OutlinedTextField(
-            value = promptInput,
-            onValueChange = { promptInput = it },
-            label = { Text("Describe the Java/XML feature, fix, or question...") },
-            minLines = 3,
-            maxLines = 6,
-            modifier = Modifier.fillMaxWidth().testTag("ai_prompt_input"),
-          )
-          Button(
-            onClick = {
-              val q = promptInput.ifBlank { aiState.selectedAction.description }
-              onRunAiCoding(q)
-            },
-            enabled = !aiState.isRunning,
-            modifier = Modifier.fillMaxWidth().testTag("run_ai_coding_button"),
-          ) {
-            if (aiState.isRunning) {
-              CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-            } else {
-              Icon(Icons.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-            }
-            Spacer(Modifier.width(6.dp))
-            Text("Run ${aiState.selectedAction.label}")
-          }
-          aiState.errorMessage?.let { err ->
-            Text(err, color = CoralError, style = MaterialTheme.typography.bodyMedium)
-          }
-        }
-      }
-    }
-
-    aiState.lastResult?.let { result ->
-      item {
-        GlassSurfaceCard(modifier = Modifier.fillMaxWidth(), accentBorder = CyberCyan) {
-          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = CyberCyan, modifier = Modifier.size(18.dp))
-                Text("Response (${result.modelUsed})", style = MaterialTheme.typography.titleMedium, color = CyberCyan)
-              }
-              Text(
-                "${result.promptTokens}+${result.outputTokens} tok",
-                style = MaterialTheme.typography.labelSmall,
-                color = TextMuted,
-              )
-            }
-            Text(result.explanationMarkdown, style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
-
-            if (result.proposedChanges.isNotEmpty()) {
-              Text("PROPOSED FILE CHANGES (REVIEW BEFORE APPLYING)", style = MaterialTheme.typography.labelMedium, color = NeonGreen)
-              result.proposedChanges.forEach { change ->
-                Surface(
-                  color = ObsidianBg.copy(alpha = 0.7f),
-                  shape = RoundedCornerShape(10.dp),
-                  modifier = Modifier.fillMaxWidth(),
-                ) {
-                  Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(change.relativePath, style = MaterialTheme.typography.labelMedium, color = NeonGreen)
-                    Text(change.summary, style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
-                    Text(
-                      change.proposedContent.lines().take(12).joinToString("\n"),
-                      fontFamily = JetBrainsMonoFontFamily,
-                      style = MaterialTheme.typography.labelSmall,
-                      color = TextPrimary,
-                    )
-                  }
-                }
-              }
-              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                  onClick = { onApplyProposedChanges(result.proposedChanges) },
-                  modifier = Modifier.testTag("approve_ai_changes_button"),
-                ) {
-                  Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                  Spacer(Modifier.width(4.dp))
-                  Text("Approve & Apply")
-                }
-                OutlinedButton(onClick = onDiscardProposals) { Text("Discard") }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun GeminiModelManagerTab(
-  hasGeminiKey: Boolean,
-  prefs: IdePreferences,
-  geminiState: GeminiSetupState,
-  onTestAndSaveKey: (String, Boolean) -> Unit,
-  onRefreshModels: () -> Unit,
-  onProbeModelQuota: (String) -> Unit,
-  onSelectGeneralModel: (String) -> Unit,
-  onSelectBuildModel: (DiscoveredGeminiModel) -> Unit,
-) {
-  var apiKeyInput by remember { mutableStateOf("") }
-  var showKey by remember { mutableStateOf(false) }
-
-  LazyColumn(
-    modifier = Modifier.fillMaxSize().padding(14.dp),
-    verticalArrangement = Arrangement.spacedBy(12.dp),
-  ) {
-    // Gemini API Key Configuration Card
-    item {
-      GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Text("Gemini API Key Configuration", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
-            Surface(
-              color = (if (hasGeminiKey) NeonGreen else AmberWarning).copy(alpha = 0.16f),
-              shape = RoundedCornerShape(6.dp),
-            ) {
-              Text(
-                if (hasGeminiKey) "Securely Stored" else "Not Configured",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (hasGeminiKey) NeonGreen else AmberWarning,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-              )
-            }
-          }
-
-          OutlinedTextField(
-            value = apiKeyInput,
-            onValueChange = { apiKeyInput = it },
-            label = { Text("Enter Google Gemini API Key") },
-            leadingIcon = { Icon(Icons.Filled.Key, contentDescription = null) },
-            trailingIcon = {
-              IconButton(onClick = { showKey = !showKey }) {
-                Icon(
-                  imageVector = if (showKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                  contentDescription = if (showKey) "Hide API Key" else "Show API Key",
-                )
-              }
-            },
-            visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().testTag("gemini_api_key_input"),
-          )
-
-          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-              onClick = { onTestAndSaveKey(apiKeyInput, false) },
-              enabled = !geminiState.isTesting,
-              modifier = Modifier.testTag("test_gemini_connection_button"),
-            ) {
-              Text("Test Connection")
-            }
-            Button(
-              onClick = {
-                onTestAndSaveKey(apiKeyInput, true)
-                apiKeyInput = ""
-              },
-              enabled = !geminiState.isTesting,
-              modifier = Modifier.testTag("save_gemini_key_button"),
-            ) {
-              Text("Save API Key")
-            }
-          }
-
-          geminiState.connectionMessage?.let { msg ->
-            Text(
-              text = msg,
-              style = MaterialTheme.typography.bodyMedium,
-              color = if (geminiState.isError) CoralError else NeonGreen,
-            )
-          }
-        }
-      }
-    }
-
-    // Quota Monitoring Card
-    item {
-      GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          val q = geminiState.quotaSnapshot
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-              Icon(Icons.Filled.Speed, contentDescription = null, tint = CyberCyan)
-              Text("QUOTA MONITOR", style = MaterialTheme.typography.labelMedium, color = CyberCyan)
-            }
-            OutlinedButton(
-              onClick = onRefreshModels,
-              enabled = !geminiState.isRefreshingModels,
-              modifier = Modifier.testTag("refresh_gemini_models_button"),
-            ) {
-              Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-              Spacer(Modifier.width(4.dp))
-              Text("Model Refresh")
-            }
-          }
-          Text(
-            "Requests: ${q.totalRequests} (${q.successfulRequests} OK, ${q.rateLimitedCount} Rate-Limited/429)",
-            style = MaterialTheme.typography.bodyMedium,
-            color = TextPrimary,
-          )
-          Text(
-            "Session Tokens: ${q.promptTokensUsed} prompt / ${q.outputTokensUsed} output • Last latency: ${q.lastLatencyMs}ms",
-            style = MaterialTheme.typography.labelSmall,
-            color = TextSecondary,
-          )
-        }
-      }
-    }
-
-    // Discovered Models List
-    items(geminiState.discoveredModels, key = { it.id }) { model ->
-      val isGeneral = model.id == prefs.generalCodingModelId
-      val isBuild = model.id == prefs.buildCodingModelId
-      val tierColor =
-        when (model.tierStatus) {
-          ModelTierStatus.FREE_TIER_ELIGIBLE -> NeonGreen
-          ModelTierStatus.PAID_OR_RESTRICTED -> AmberWarning
-          ModelTierStatus.QUOTA_EXHAUSTED -> CoralError
-          ModelTierStatus.UNVERIFIED -> CyberCyan
-        }
-
-      GlassSurfaceCard(
-        modifier = Modifier.fillMaxWidth(),
-        accentBorder = if (isBuild || isGeneral) NeonGreen else null,
-      ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Column(modifier = Modifier.weight(1f)) {
-              Text(model.displayName, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
-              Text(model.id, style = MaterialTheme.typography.labelSmall, color = TextMuted)
-            }
-            Surface(color = tierColor.copy(alpha = 0.16f), shape = RoundedCornerShape(6.dp)) {
+              Text("AI Coding Workspace", style = MaterialTheme.typography.titleLarge, color = glass.textPrimary)
+              val activeModelLabel =
+                geminiState.autoSelectedModel?.displayName
+                  ?: prefs.generalCodingModelId.ifBlank { "No verified free coding model" }
               Text(
-                model.tierStatus.label,
+                "${geminiState.activeProvider.label} • $activeModelLabel",
                 style = MaterialTheme.typography.labelSmall,
-                color = tierColor,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                color = if (geminiState.autoSelectedModel != null) glass.secondaryNeon else glass.warningColor,
+              )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+              IconButton(
+                onClick = { showVoicePanel = !showVoicePanel },
+                modifier = Modifier.testTag("toggle_ai_voice_panel"),
+              ) {
+                Icon(
+                  Icons.Filled.RecordVoiceOver,
+                  contentDescription = "AI Voice Controls",
+                  tint = if (prefs.aiVoiceEnabled) glass.primaryNeon else glass.textSecondary,
+                )
+              }
+              if (aiState.canUndoLastAiApply) {
+                OutlinedButton(
+                  onClick = onUndoLastAiApply,
+                  modifier = Modifier.testTag("undo_last_ai_apply_button"),
+                ) {
+                  Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(Modifier.width(4.dp))
+                  Text("Undo")
+                }
+              }
+            }
+          }
+
+          if (geminiState.autoSelectedModel == null && geminiState.noFreeModelReason != null) {
+            Surface(
+              color = glass.warningColor.copy(alpha = 0.14f),
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth().clickable { onOpenSetupTab() },
+            ) {
+              Text(
+                geminiState.noFreeModelReason,
+                style = MaterialTheme.typography.labelSmall,
+                color = glass.warningColor,
+                modifier = Modifier.padding(10.dp),
               )
             }
           }
 
           Text(
-            "Capabilities: ${model.supportedGenerationMethods.joinToString(", ").ifBlank { "None" }}",
+            "Target: ${activeFilePath ?: activeProject?.name ?: "Project"} • Manual mode always remains available.",
             style = MaterialTheme.typography.labelSmall,
-            color = TextSecondary,
-          )
-          Text(
-            "Limits: ${model.inputTokenLimit} in / ${model.outputTokenLimit} out",
-            style = MaterialTheme.typography.labelSmall,
-            color = TextMuted,
+            color = glass.textMuted,
           )
 
           Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            AiCodingAction.entries.forEach { action ->
+              FilterChip(
+                selected = aiState.selectedAction == action,
+                onClick = { onSelectAction(action) },
+                label = { Text(action.label) },
+              )
+            }
+          }
+
+          OutlinedTextField(
+            value = promptInput,
+            onValueChange = { promptInput = it },
+            label = { Text("Describe the feature, screen, refactor, or fix") },
+            minLines = 3,
+            maxLines = 6,
+            modifier = Modifier.fillMaxWidth().testTag("ai_prompt_input"),
+          )
+
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            if (aiState.isStreamingActive) {
+              OutlinedButton(
+                onClick = onCancelStreaming,
+                modifier = Modifier.fillMaxWidth().testTag("stop_ai_streaming_button"),
+              ) {
+                Icon(Icons.Filled.Stop, contentDescription = null, tint = glass.errorColor, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Stop AI Generation", color = glass.errorColor)
+              }
+            } else {
+              Button(
+                onClick = {
+                  onRunAiCoding(
+                    promptInput.ifBlank {
+                      "${aiState.selectedAction.label} for ${activeFilePath ?: "this project"}"
+                    },
+                  )
+                },
+                enabled = !aiState.isRunning,
+                colors = ButtonDefaults.buttonColors(containerColor = glass.primaryNeon, contentColor = glass.onPrimaryAction),
+                modifier = Modifier.fillMaxWidth().testTag("run_ai_coding_button"),
+              ) {
+                Icon(Icons.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Run ${aiState.selectedAction.label}", fontWeight = FontWeight.Bold)
+              }
+            }
+          }
+
+          aiState.errorMessage?.let { err ->
+            Text(err, style = MaterialTheme.typography.bodyMedium, color = glass.errorColor)
+          }
+        }
+      }
+    }
+
+    // Optional AI Voice Mode Controls
+    if (showVoicePanel) {
+      item {
+        GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(
+                  if (prefs.aiVoiceEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                  contentDescription = null,
+                  tint = glass.secondaryNeon,
+                )
+                Text("Optional AI Voice Mode", style = MaterialTheme.typography.titleMedium, color = glass.textPrimary)
+              }
+              Switch(
+                checked = prefs.aiVoiceEnabled,
+                onCheckedChange = {
+                  onUpdateVoiceSettings(it, prefs.aiVoiceName, prefs.aiVoiceSpeed, prefs.aiVoiceVolume)
+                },
+              )
+            }
+            if (availableVoices.isNotEmpty()) {
+              Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                availableVoices.take(8).forEach { v ->
+                  FilterChip(
+                    selected = prefs.aiVoiceName == v.name,
+                    onClick = {
+                      onUpdateVoiceSettings(prefs.aiVoiceEnabled, v.name, prefs.aiVoiceSpeed, prefs.aiVoiceVolume)
+                    },
+                    label = { Text("${v.localeTag} (${v.name.take(14)})", style = MaterialTheme.typography.labelSmall) },
+                  )
+                }
+              }
+            }
+            Text("Speed: ${"%.1f".format(prefs.aiVoiceSpeed)}x", style = MaterialTheme.typography.labelSmall, color = glass.textSecondary)
+            Slider(
+              value = prefs.aiVoiceSpeed,
+              onValueChange = { onUpdateVoiceSettings(prefs.aiVoiceEnabled, prefs.aiVoiceName, it, prefs.aiVoiceVolume) },
+              valueRange = 0.6f..1.8f,
+            )
+            Text("Volume: ${(prefs.aiVoiceVolume * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = glass.textSecondary)
+            Slider(
+              value = prefs.aiVoiceVolume,
+              onValueChange = { onUpdateVoiceSettings(prefs.aiVoiceEnabled, prefs.aiVoiceName, prefs.aiVoiceSpeed, it) },
+              valueRange = 0.2f..1.0f,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              OutlinedButton(
+                onClick = {
+                  val summary = aiState.lastResult?.explanationMarkdown ?: "Nebula AI voice preview ready."
+                  onSpeakText(summary)
+                },
+              ) {
+                Text("Speak Output")
+              }
+              if (isVoiceSpeaking) {
+                OutlinedButton(onClick = onStopSpeaking) {
+                  Text("Stop Speaking")
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Live Streaming Coding Canvas (Animation ONLY active while streaming)
+    if (aiState.isStreamingActive) {
+      item {
+        val infiniteTransition = rememberInfiniteTransition(label = "ai_stream_pulse")
+        val pulseBorder by infiniteTransition.animateColor(
+          initialValue = glass.primaryNeon,
+          targetValue = glass.secondaryNeon,
+          animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+          label = "pulse_color",
+        )
+        GlassSurfaceCard(modifier = Modifier.fillMaxWidth().testTag("ai_live_stream_card"), accentBorder = pulseBorder, borderWidth = 2.dp) {
+          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = pulseBorder)
+              Text(
+                aiState.streamingStageLabel.ifBlank { "AI Streaming Code..." },
+                style = MaterialTheme.typography.titleMedium,
+                color = pulseBorder,
+                fontWeight = FontWeight.SemiBold,
+              )
+            }
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = pulseBorder)
+            aiState.streamingFilePath?.let { path ->
+              Text("Active file: $path", style = MaterialTheme.typography.labelSmall, color = glass.primaryNeon)
+            }
+            Surface(
+              color = glass.canvasBg.copy(alpha = 0.8f),
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth().heightIn(min = 100.dp, max = 220.dp),
+            ) {
+              Column(modifier = Modifier.padding(10.dp).verticalScroll(rememberScrollState())) {
+                Text(
+                  text = aiState.streamingBuffer.takeLast(3200).ifBlank { "Waiting for tokens..." },
+                  fontFamily = JetBrainsMonoFontFamily,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = glass.textPrimary,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3. AI Output & Selective Diff Review Card (Animation stopped cleanly; output persists)
+    aiState.lastResult?.let { result ->
+      item {
+        AiChangeReviewCard(
+          result = result,
+          activeProject = activeProject,
+          onApplyProposedChanges = onApplyProposedChanges,
+          onDiscardProposals = onDiscardProposals,
+          onSpeakSummary = { onSpeakText(result.explanationMarkdown) },
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun AiChangeReviewCard(
+  result: com.example.ai.AiCodingResult,
+  activeProject: AndroidProject?,
+  onApplyProposedChanges: (List<ProposedFileChange>) -> Unit,
+  onDiscardProposals: () -> Unit,
+  onSpeakSummary: () -> Unit,
+) {
+  val glass = LocalNebulaGlass.current
+  val selectionMap = remember(result) {
+    mutableStateMapOf<String, Boolean>().apply {
+      result.proposedChanges.forEach { put(it.relativePath, true) }
+    }
+  }
+  val expandedDiffMap = remember(result) { mutableStateMapOf<String, Boolean>() }
+
+  GlassSurfaceCard(modifier = Modifier.fillMaxWidth().testTag("ai_change_review_card"), accentBorder = glass.secondaryNeon) {
+    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text("AI Change Review", style = MaterialTheme.typography.titleLarge, color = glass.secondaryNeon)
+          Text(
+            "Model: ${result.modelUsed} • ${result.proposedChanges.size} file(s)",
+            style = MaterialTheme.typography.labelSmall,
+            color = glass.textMuted,
+          )
+        }
+        IconButton(onClick = onSpeakSummary) {
+          Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Read AI summary aloud", tint = glass.secondaryNeon)
+        }
+      }
+
+      if (result.explanationMarkdown.isNotBlank()) {
+        Text(result.explanationMarkdown, style = MaterialTheme.typography.bodyMedium, color = glass.textPrimary)
+      }
+
+      // Pre-Apply Validation Report
+      result.validationReport?.let { valRep ->
+        val totalIssues = valRep.errors.size + valRep.warnings.size
+        if (!valRep.isReadyToApply || totalIssues > 0) {
+          Surface(
+            color = (if (!valRep.isReadyToApply) glass.errorColor else glass.warningColor).copy(alpha = 0.14f),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(
+                  Icons.Filled.WarningAmber,
+                  contentDescription = null,
+                  tint = if (!valRep.isReadyToApply) glass.errorColor else glass.warningColor,
+                  modifier = Modifier.size(16.dp),
+                )
+                Text(
+                  "Pre-Apply Validation ($totalIssues issue(s))",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = glass.textPrimary,
+                )
+              }
+              valRep.errors.take(3).forEach { err ->
+                Text("Error: $err", style = MaterialTheme.typography.labelSmall, color = glass.errorColor)
+              }
+              valRep.warnings.take(3).forEach { warn ->
+                Text("Warning: $warn", style = MaterialTheme.typography.labelSmall, color = glass.textSecondary)
+              }
+            }
+          }
+        }
+      }
+
+      val existingFiles = activeProject?.files?.associateBy { it.relativePath }.orEmpty()
+      result.proposedChanges.forEach { change ->
+        val isChecked = selectionMap[change.relativePath] ?: true
+        val isExpanded = expandedDiffMap[change.relativePath] ?: false
+        val kindColor =
+          when (change.kind) {
+            ChangeKind.NEW -> NeonGreen
+            ChangeKind.MODIFIED -> glass.secondaryNeon
+            ChangeKind.DELETED -> glass.errorColor
+          }
+
+        Surface(
+          color = glass.surfaceBg.copy(alpha = 0.72f),
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Checkbox(
+                checked = isChecked,
+                onCheckedChange = { selectionMap[change.relativePath] = it },
+              )
+              Column(modifier = Modifier.weight(1f)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                  Surface(color = kindColor.copy(alpha = 0.18f), shape = RoundedCornerShape(4.dp)) {
+                    Text(
+                      change.kind.label,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = kindColor,
+                      modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                  }
+                  Text(change.relativePath, style = MaterialTheme.typography.labelMedium, color = glass.textPrimary)
+                }
+                Text(change.summary, style = MaterialTheme.typography.labelSmall, color = glass.textSecondary)
+              }
+              IconButton(onClick = { expandedDiffMap[change.relativePath] = !isExpanded }) {
+                Icon(
+                  if (isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                  contentDescription = "Toggle diff preview",
+                  tint = glass.secondaryNeon,
+                )
+              }
+            }
+
+            if (isExpanded) {
+              val oldText = existingFiles[change.relativePath]?.content.orEmpty()
+              val diffLines = remember(change.relativePath, oldText, change.proposedContent) {
+                AiCodeValidator.computeLineDiff(oldText, change.proposedContent).take(60)
+              }
+              Column(
+                modifier =
+                  Modifier
+                    .fillMaxWidth()
+                    .background(glass.canvasBg.copy(alpha = 0.85f), RoundedCornerShape(8.dp))
+                    .padding(8.dp),
+              ) {
+                diffLines.forEach { d ->
+                  val (prefix, color) =
+                    when (d.type) {
+                      DiffLineType.ADDED -> "+ " to NeonGreen
+                      DiffLineType.REMOVED -> "- " to glass.errorColor
+                      DiffLineType.CONTEXT -> "  " to glass.textMuted
+                    }
+                  Text(
+                    text = "$prefix${d.text}",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = color,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (result.proposedChanges.isNotEmpty()) {
+        val selectedList = result.proposedChanges.filter { selectionMap[it.relativePath] == true }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+          Button(
+            onClick = { onApplyProposedChanges(result.proposedChanges) },
+            colors = ButtonDefaults.buttonColors(containerColor = glass.primaryNeon, contentColor = glass.onPrimaryAction),
+            modifier = Modifier.weight(1f).testTag("apply_all_ai_changes_button"),
+          ) {
+            Text("Apply All (${result.proposedChanges.size})")
+          }
+          OutlinedButton(
+            onClick = { onApplyProposedChanges(selectedList) },
+            enabled = selectedList.isNotEmpty(),
+            modifier = Modifier.weight(1f).testTag("apply_selected_ai_changes_button"),
+          ) {
+            Text("Apply Selected (${selectedList.size})")
+          }
+          TextButton(onClick = onDiscardProposals) {
+            Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(2.dp))
+            Text("Reject")
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AiAutoDiscoveryTab(
+  hasAnyKey: Boolean,
+  configuredProviders: Set<AiProviderKind>,
+  prefs: IdePreferences,
+  geminiState: GeminiSetupState,
+  onConnectAiKeyAuto: (key: String, providerOverride: AiProviderKind?, save: Boolean) -> Unit,
+  onRemoveProviderKey: (AiProviderKind) -> Unit,
+  onRefreshModels: () -> Unit,
+  onUpdateCustomOpenAiUrl: (String, String) -> Unit,
+) {
+  val glass = LocalNebulaGlass.current
+  var keyInput by remember { mutableStateOf("") }
+  var showKey by remember { mutableStateOf(false) }
+  var selectedProviderOverride by remember { mutableStateOf<AiProviderKind?>(null) }
+  var customBaseUrl by remember(prefs.customOpenAiBaseUrl) { mutableStateOf(prefs.customOpenAiBaseUrl) }
+
+  LazyColumn(
+    modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+  ) {
+    item {
+      GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.Key, contentDescription = null, tint = glass.secondaryNeon)
+            Column {
+              Text("Smart AI Key & Auto-Discovery", style = MaterialTheme.typography.titleLarge, color = glass.textPrimary)
+              Text(
+                "Enter only an API key. Nebula detects the provider, checks available models & free-tier eligibility, and picks the best free coding model automatically.",
+                style = MaterialTheme.typography.labelSmall,
+                color = glass.textSecondary,
+              )
+            }
+          }
+
+          Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
             FilterChip(
-              selected = isGeneral,
-              enabled = model.isEligibleForGeneralRole,
-              onClick = { onSelectGeneralModel(model.id) },
-              label = { Text(if (isGeneral) "General Role ✓" else "Set General") },
+              selected = selectedProviderOverride == null,
+              onClick = { selectedProviderOverride = null },
+              label = { Text("Auto-Detect Provider") },
             )
-            FilterChip(
-              selected = isBuild,
-              enabled = model.isEligibleForBuildRole,
-              onClick = { onSelectBuildModel(model) },
-              label = { Text(if (isBuild) "Build Role ✓" else "Set Build Model") },
+            AiProviderKind.entries.forEach { prov ->
+              FilterChip(
+                selected = selectedProviderOverride == prov,
+                onClick = { selectedProviderOverride = prov },
+                label = { Text(prov.label) },
+              )
+            }
+          }
+
+          if (selectedProviderOverride == AiProviderKind.OPENAI_COMPATIBLE) {
+            OutlinedTextField(
+              value = customBaseUrl,
+              onValueChange = {
+                customBaseUrl = it
+                onUpdateCustomOpenAiUrl(it, "")
+              },
+              label = { Text("Compatible Base URL (e.g. https://api.openai.com/v1)") },
+              singleLine = true,
+              modifier = Modifier.fillMaxWidth(),
             )
-            OutlinedButton(onClick = { onProbeModelQuota(model.id) }) {
-              Text("Test Quota")
+          }
+
+          OutlinedTextField(
+            value = keyInput,
+            onValueChange = { keyInput = it },
+            label = { Text("Provider API Key (AIza..., sk-or-..., or compatible)") },
+            visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+              IconButton(onClick = { showKey = !showKey }) {
+                Icon(if (showKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, contentDescription = "Toggle key visibility")
+              }
+            },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("gemini_api_key_input"),
+          )
+
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+              onClick = { onConnectAiKeyAuto(keyInput, selectedProviderOverride, true) },
+              enabled = !geminiState.isTesting && keyInput.isNotBlank(),
+              colors = ButtonDefaults.buttonColors(containerColor = glass.primaryNeon, contentColor = glass.onPrimaryAction),
+              modifier = Modifier.weight(1f).testTag("save_gemini_key_button"),
+            ) {
+              Text(if (geminiState.isTesting) "Discovering..." else "Save & Auto-Discover")
+            }
+            OutlinedButton(
+              onClick = onRefreshModels,
+              enabled = hasAnyKey && !geminiState.isRefreshingModels,
+            ) {
+              Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(4.dp))
+              Text("Re-Scan")
+            }
+          }
+
+          geminiState.connectionMessage?.let { msg ->
+            Text(
+              msg,
+              style = MaterialTheme.typography.bodyMedium,
+              color = if (geminiState.isError) glass.errorColor else NeonGreen,
+            )
+          }
+        }
+      }
+    }
+
+    // Stored Providers & Remove Key Controls
+    if (configuredProviders.isNotEmpty()) {
+      item {
+        GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("ENCRYPTED PROVIDER KEYS", style = MaterialTheme.typography.labelMedium, color = glass.secondaryNeon)
+            configuredProviders.forEach { prov ->
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                  Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = NeonGreen, modifier = Modifier.size(16.dp))
+                  Text("${prov.label} (Encrypted in Keystore)", color = glass.textPrimary)
+                }
+                IconButton(onClick = { onRemoveProviderKey(prov) }) {
+                  Icon(Icons.Filled.DeleteOutline, contentDescription = "Remove ${prov.label} key", tint = glass.errorColor)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Auto-Selected Model + Honest Free Eligibility Report
+    item {
+      GlassSurfaceCard(modifier = Modifier.fillMaxWidth(), accentBorder = glass.secondaryNeon) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text("ACTIVE AUTO-SELECTED ENGINE", style = MaterialTheme.typography.labelMedium, color = glass.secondaryNeon)
+          val selected = geminiState.autoSelectedModel
+          if (selected != null) {
+            Text(selected.displayName, style = MaterialTheme.typography.titleLarge, color = NeonGreen)
+            Text(
+              "ID: ${selected.id} • ${selected.pricingNote}",
+              style = MaterialTheme.typography.labelSmall,
+              color = glass.textSecondary,
+            )
+            if (geminiState.fallbackModels.isNotEmpty()) {
+              Text(
+                "Auto-Fallback Queue: ${geminiState.fallbackModels.joinToString { it.id }}",
+                style = MaterialTheme.typography.labelSmall,
+                color = glass.textMuted,
+              )
+            }
+          } else {
+            Text(
+              geminiState.noFreeModelReason
+                ?: "No verified free coding model selected yet. Connect an API key to auto-discover.",
+              style = MaterialTheme.typography.bodyMedium,
+              color = glass.warningColor,
+            )
+          }
+        }
+      }
+    }
+
+    if (geminiState.autoDiscoveredModels.isNotEmpty()) {
+      item {
+        Text(
+          "DISCOVERED PROVIDER CATALOG (${geminiState.autoDiscoveredModels.size})",
+          style = MaterialTheme.typography.labelMedium,
+          color = glass.secondaryNeon,
+        )
+      }
+      items(geminiState.autoDiscoveredModels.take(30), key = { "${it.provider.name}:${it.id}" }) { m ->
+        GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+          Row(
+            modifier = Modifier.padding(12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(m.displayName, style = MaterialTheme.typography.titleMedium, color = glass.textPrimary)
+              Text("${m.id} • ${m.pricingNote}", style = MaterialTheme.typography.labelSmall, color = glass.textMuted)
+            }
+            Surface(
+              color = (if (m.isFreeAccessible && m.supportsCodeGeneration) NeonGreen else glass.warningColor).copy(alpha = 0.16f),
+              shape = RoundedCornerShape(6.dp),
+            ) {
+              Text(
+                if (m.isFreeAccessible && m.supportsCodeGeneration) "FREE CODING" else m.tierStatus.label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (m.isFreeAccessible && m.supportsCodeGeneration) NeonGreen else glass.warningColor,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+              )
             }
           }
         }

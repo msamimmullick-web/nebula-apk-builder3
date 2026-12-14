@@ -17,6 +17,8 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -60,3 +62,15 @@ jobs:
           name: app-debug-apk
           path: ${{ inputs.project_path || '.' }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Publish APK to GitHub Release
+        working-directory: ${{ inputs.project_path || '.' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK_FILES=(app/build/outputs/apk/debug/*.apk)
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" "${APK_FILES[@]}" \
+            --title "${{ inputs.project_name || 'NebulaIDE' }} Build #${{ github.run_number }}" \
+            --notes "Automated Android APK build via GitHub Actions." \
+            --latest || gh release upload "$TAG" "${APK_FILES[@]}" --clobber

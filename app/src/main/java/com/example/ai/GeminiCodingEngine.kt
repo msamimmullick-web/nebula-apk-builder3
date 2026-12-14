@@ -2,17 +2,15 @@ package com.example.ai
 
 import com.example.project.AndroidProject
 import com.example.project.ProjectFile
+import com.example.security.AiProviderKind
 import org.json.JSONArray
 import org.json.JSONObject
 
 class GeminiCodingEngine(
   private val geminiClient: GeminiApiClient,
+  private val aiProviderClient: AiProviderClient = AiProviderClient(),
 ) {
 
-  /**
-   * Enforces Requirement 6: Only an eligible, configured Gemini model may control
-   * build-preparation and automated build-fixing workflows.
-   */
   fun validateBuildModelEligibility(
     selectedBuildModelId: String,
     discoveredModels: List<DiscoveredGeminiModel>,
@@ -20,7 +18,7 @@ class GeminiCodingEngine(
     if (selectedBuildModelId.isBlank()) {
       return Result.failure(
         IllegalStateException(
-          "No Gemini Build Coding Model is selected. Configure an eligible Gemini model in Model Manager before building.",
+          "No Gemini Build Coding Model is selected. Configure an eligible Gemini model before AI build assist.",
         ),
       )
     }
@@ -31,7 +29,7 @@ class GeminiCodingEngine(
       }
         ?: return Result.failure(
           IllegalStateException(
-            "Selected Build Coding Model '$selectedBuildModelId' is not present in the verified Gemini API model catalog. Refresh models and choose an eligible Gemini model.",
+            "Selected Build Coding Model '$selectedBuildModelId' is not present in the verified Gemini API model catalog.",
           ),
         )
 
@@ -69,41 +67,12 @@ class GeminiCodingEngine(
   ): Result<AiCodingResult> {
     if (modelId.isBlank()) {
       return Result.failure(
-        IllegalStateException("Select a General Coding Model in Gemini Model Manager first."),
+        IllegalStateException("Select or auto-discover a coding model first."),
       )
     }
     val contextDump = buildProjectContext(project, activeFilePath, maxChars = 24000)
-    val systemPrompt =
-      """
-      You are an expert Android Java & XML IDE coding engine.
-      Task: ${action.label} (${action.description}).
-      CRITICAL RULES:
-      1. Read the provided project files carefully before suggesting changes.
-      2. Preserve existing working functionality unless fixing a defect.
-      3. Target Java (Android SDK, AppCompat/AndroidX) and XML/Gradle/AndroidManifest.xml.
-      4. Respond ONLY with a valid JSON object matching this schema:
-      {
-        "explanation": "Clear concise explanation of analysis or proposed changes.",
-        "changes": [
-          {
-            "path": "relative/path/from/project/root",
-            "summary": "1-line summary of change",
-            "content": "Complete updated file content"
-          }
-        ]
-      }
-      If the task is purely informational (e.g., Explain Code or Analyze Project without edits), return "changes": [].
-      """.trimIndent()
-
-    val prompt =
-      """
-      Action: ${action.label}
-      Active File: ${activeFilePath ?: "None"}
-      User Request: $userInstruction
-
-      === CURRENT PROJECT FILES (${project.name}, mode=${project.mode.name}) ===
-      $contextDump
-      """.trimIndent()
+    val systemPrompt = buildCodingSystemPrompt(project, action)
+    val prompt = buildCodingUserPrompt(action, activeFilePath, userInstruction, project, contextDump)
 
     return executeAndParse(
       apiKey = apiKey,
@@ -111,8 +80,80 @@ class GeminiCodingEngine(
       role = GeminiModelRole.GENERAL_CODING,
       systemPrompt = systemPrompt,
       userPrompt = prompt,
-      projectFiles = project.files,
+      project = project,
     )
+  }
+
+  /**
+   * Multi-provider SSE streaming coding workflow with automatic fallback across discovered
+   * free coding models and pre-present validation pipeline.
+   */
+  suspend fun runStreamingCodingTask(
+    provider: AiProviderKind,
+    apiKey: String,
+    candidateModelIds: List<String>,
+    customBaseUrl: String,
+    action: AiCodingAction,
+    userInstruction: String,
+    project: AndroidProject,
+    activeFilePath: String?,
+    onStreamChunk: (accumulatedText: String, detectedFile: String?) -> Unit,
+  ): Result<AiCodingResult> {
+    if (candidateModelIds.isEmpty()) {
+      return Result.failure(
+        IllegalStateException("No coding-capable model is available. Connect an API key in AI Studio."),
+      )
+    }
+    val contextDump = buildProjectContext(project, activeFilePath, maxChars = 26000)
+    val systemPrompt = buildCodingSystemPrompt(project, action)
+    val userPrompt = buildCodingUserPrompt(action, activeFilePath, userInstruction, project, contextDump)
+
+    var lastFailure: String = "Model request failed."
+    for (modelId in candidateModelIds.distinct()) {
+      val accumulated = StringBuilder()
+      val streamRes =
+        aiProviderClient.streamGenerate(
+          provider = provider,
+          apiKey = apiKey,
+          modelId = modelId,
+          systemInstruction = systemPrompt,
+          userPrompt = userPrompt,
+          customOpenAiBaseUrl = customBaseUrl,
+          onChunk = { chunk ->
+            accumulated.append(chunk)
+            val full = accumulated.toString()
+            val detectedFile =
+              Regex(""""path"\s*:\s*"([^"]+)"""").findAll(full).lastOrNull()?.groupValues?.get(1)
+            onStreamChunk(full, detectedFile)
+          },
+        )
+      when (streamRes) {
+        is GeminiGenerationResult.Success -> {
+          val parsed = parseAiResponse(streamRes.text, project.files)
+          val validation = AiCodeValidator.validateProposedChanges(project, parsed.second)
+          return Result.success(
+            AiCodingResult(
+              modelUsed = modelId,
+              roleUsed = GeminiModelRole.GENERAL_CODING,
+              explanationMarkdown = parsed.first,
+              proposedChanges = parsed.second,
+              promptTokens = streamRes.promptTokens,
+              outputTokens = streamRes.outputTokens,
+              validationReport = validation,
+            ),
+          )
+        }
+        is GeminiGenerationResult.Failure -> {
+          lastFailure = streamRes.message
+          // Fallback on rate limits, quota exhaustion, or temporary unavailability
+          val shouldTryNext =
+            streamRes.isQuotaExceeded ||
+              streamRes.httpCode in setOf(404, 429, 500, 502, 503)
+          if (!shouldTryNext) break
+        }
+      }
+    }
+    return Result.failure(IllegalStateException(lastFailure))
   }
 
   suspend fun prepareAndValidateBuildWithBuildModel(
@@ -123,8 +164,8 @@ class GeminiCodingEngine(
     val contextDump = buildProjectContext(project, null, maxChars = 28000)
     val systemPrompt =
       """
-      You are the authorized Gemini Build Coding Model preparing an Android Java project for Gradle compilation on GitHub Actions.
-      Inspect AndroidManifest.xml, build.gradle files, Java sources, and XML resources for compilation blockers (missing imports, package mismatches, manifest activity mismatches, invalid Gradle syntax, or missing resources).
+      You are the authorized Gemini Build Coding Model preparing an Android Kotlin/Java project for Gradle compilation on GitHub Actions.
+      Inspect AndroidManifest.xml, build.gradle files, Kotlin/Java sources, and XML resources for compilation blockers.
       If the project is already valid and build-ready, return "changes": [] and explain readiness.
       Respond ONLY with valid JSON:
       {
@@ -141,7 +182,7 @@ class GeminiCodingEngine(
 
     val prompt =
       """
-      Project: ${project.name} (${project.packageName}, mode=${project.mode.name})
+      Project: ${project.name} (${project.packageName}, lang=${project.programmingLanguage.label}, minSdk=${project.minSdk}, compileSdk=${project.compileSdk}, targetSdk=${project.targetSdk})
       Inspect all files and report build readiness or required pre-build fixes:
       $contextDump
       """.trimIndent()
@@ -152,7 +193,7 @@ class GeminiCodingEngine(
       role = GeminiModelRole.BUILD_CODING,
       systemPrompt = systemPrompt,
       userPrompt = prompt,
-      projectFiles = project.files,
+      project = project,
     )
   }
 
@@ -168,8 +209,8 @@ class GeminiCodingEngine(
 
     val systemPrompt =
       """
-      You are the authorized Gemini Build Coding Model diagnosing a failed GitHub Actions Android Gradle APK build.
-      Identify exact compilation, resource, manifest, or Gradle errors from the real build logs, and produce corrected source files.
+      You are an Android Build Diagnosis Engine analyzing a failed GitHub Actions Android Gradle APK build.
+      Identify exact compilation, Kotlin/Java, resource, manifest, SDK, or Gradle errors from the real build logs, and produce corrected source files.
       Preserve existing working functionality.
       Respond ONLY with valid JSON:
       {
@@ -186,7 +227,7 @@ class GeminiCodingEngine(
 
     val prompt =
       """
-      Project: ${project.name} (${project.packageName})
+      Project: ${project.name} (${project.packageName}, compileSdk=${project.compileSdk})
       === GITHUB ACTIONS BUILD LOGS ===
       $trimmedLogs
 
@@ -200,9 +241,118 @@ class GeminiCodingEngine(
       role = GeminiModelRole.BUILD_CODING,
       systemPrompt = systemPrompt,
       userPrompt = prompt,
-      projectFiles = project.files,
+      project = project,
     )
   }
+
+  suspend fun analyzeBuildFailureWithProvider(
+    provider: AiProviderKind,
+    apiKey: String,
+    modelId: String,
+    customBaseUrl: String,
+    project: AndroidProject,
+    buildLogs: String,
+  ): Result<AiCodingResult> {
+    val contextDump = buildProjectContext(project, null, maxChars = 22000)
+    val trimmedLogs =
+      if (buildLogs.length > 14000) buildLogs.takeLast(14000) else buildLogs
+
+    val systemPrompt =
+      """
+      You are an expert Android Build Engineer diagnosing a failed Gradle APK build.
+      Identify exact compiler, resource, manifest, dependency, or SDK errors and return valid corrected files.
+      Respond ONLY with valid JSON:
+      {
+        "explanation": "Root cause analysis referencing exact log lines.",
+        "changes": [
+          {
+            "path": "relative/path",
+            "summary": "1-line fix summary",
+            "content": "Complete fixed file content"
+          }
+        ]
+      }
+      """.trimIndent()
+
+    val userPrompt =
+      """
+      Project: ${project.name} (${project.packageName}, compileSdk=${project.compileSdk}, targetSdk=${project.targetSdk})
+      === BUILD LOGS ===
+      $trimmedLogs
+
+      === PROJECT FILES ===
+      $contextDump
+      """.trimIndent()
+
+    val res =
+      aiProviderClient.streamGenerate(
+        provider = provider,
+        apiKey = apiKey,
+        modelId = modelId,
+        systemInstruction = systemPrompt,
+        userPrompt = userPrompt,
+        customOpenAiBaseUrl = customBaseUrl,
+        onChunk = {},
+      )
+    return when (res) {
+      is GeminiGenerationResult.Failure -> Result.failure(IllegalStateException(res.message))
+      is GeminiGenerationResult.Success -> {
+        val parsed = parseAiResponse(res.text, project.files)
+        val validation = AiCodeValidator.validateProposedChanges(project, parsed.second)
+        Result.success(
+          AiCodingResult(
+            modelUsed = modelId,
+            roleUsed = GeminiModelRole.BUILD_CODING,
+            explanationMarkdown = parsed.first,
+            proposedChanges = parsed.second,
+            promptTokens = res.promptTokens,
+            outputTokens = res.outputTokens,
+            validationReport = validation,
+          ),
+        )
+      }
+    }
+  }
+
+  private fun buildCodingSystemPrompt(project: AndroidProject, action: AiCodingAction): String =
+    """
+    You are an expert Android Studio IDE coding engine targeting ${project.programmingLanguage.label} + Android XML + Gradle.
+    Task: ${action.label} (${action.description}).
+    CRITICAL RULES:
+    1. Inspect existing project files, package '${project.packageName}', compileSdk ${project.compileSdk}, targetSdk ${project.targetSdk}, and minSdk ${project.minSdk}.
+    2. Never leave placeholders, stub TODOs, broken imports, or undefined XML resource references.
+    3. Preserve existing working functionality unless fixing a defect.
+    4. Respond ONLY with a valid JSON object matching this schema:
+    {
+      "explanation": "Clear concise explanation of analysis or proposed changes.",
+      "changes": [
+        {
+          "path": "relative/path/from/project/root",
+          "action": "create_or_update",
+          "summary": "1-line summary of change",
+          "content": "Complete updated file content"
+        }
+      ]
+    }
+    To delete an obsolete file, set "action": "delete" and "content": "".
+    If purely informational (Explain / Analyze), return "changes": [].
+    """.trimIndent()
+
+  private fun buildCodingUserPrompt(
+    action: AiCodingAction,
+    activeFilePath: String?,
+    userInstruction: String,
+    project: AndroidProject,
+    contextDump: String,
+  ): String =
+    """
+    Action: ${action.label}
+    Active File: ${activeFilePath ?: "None"}
+    User Request: $userInstruction
+
+    === CURRENT PROJECT FILES (${project.name}, lang=${project.programmingLanguage.label}, mode=${project.mode.name}) ===
+    $contextDump
+    """.trimIndent()
 
   private suspend fun executeAndParse(
     apiKey: String,
@@ -210,7 +360,7 @@ class GeminiCodingEngine(
     role: GeminiModelRole,
     systemPrompt: String,
     userPrompt: String,
-    projectFiles: List<ProjectFile>,
+    project: AndroidProject,
   ): Result<AiCodingResult> {
     return when (
       val res =
@@ -223,7 +373,8 @@ class GeminiCodingEngine(
     ) {
       is GeminiGenerationResult.Failure -> Result.failure(IllegalStateException(res.message))
       is GeminiGenerationResult.Success -> {
-        val parsed = parseAiResponse(res.text, projectFiles)
+        val parsed = parseAiResponse(res.text, project.files)
+        val validation = AiCodeValidator.validateProposedChanges(project, parsed.second)
         Result.success(
           AiCodingResult(
             modelUsed = modelId,
@@ -232,13 +383,14 @@ class GeminiCodingEngine(
             proposedChanges = parsed.second,
             promptTokens = res.promptTokens,
             outputTokens = res.outputTokens,
+            validationReport = validation,
           ),
         )
       }
     }
   }
 
-  private fun parseAiResponse(
+  fun parseAiResponse(
     rawText: String,
     existingFiles: List<ProjectFile>,
   ): Pair<String, List<ProposedFileChange>> {
@@ -264,16 +416,31 @@ class GeminiCodingEngine(
           val item = changesArr.optJSONObject(i) ?: continue
           val path = item.optString("path", "").trim().trimStart('/')
           val content = item.optString("content", "")
+          val actionFlag = item.optString("action", "").lowercase()
           val summary = item.optString("summary", "Update $path")
-          if (path.isNotBlank() && content.isNotBlank()) {
-            proposals.add(
-              ProposedFileChange(
-                relativePath = path,
-                originalContent = existingMap[path]?.content,
-                proposedContent = content,
-                summary = summary,
-              ),
-            )
+          if (path.isNotBlank()) {
+            val orig = existingMap[path]?.content
+            if (actionFlag == "delete") {
+              proposals.add(
+                ProposedFileChange(
+                  relativePath = path,
+                  originalContent = orig,
+                  proposedContent = "",
+                  summary = summary.ifBlank { "Delete $path" },
+                  kind = ChangeKind.DELETED,
+                ),
+              )
+            } else if (content.isNotBlank()) {
+              proposals.add(
+                ProposedFileChange(
+                  relativePath = path,
+                  originalContent = orig,
+                  proposedContent = content,
+                  summary = summary,
+                  kind = if (orig == null) ChangeKind.NEW else ChangeKind.MODIFIED,
+                ),
+              )
+            }
           }
         }
         return explanation to proposals
@@ -290,14 +457,16 @@ class GeminiCodingEngine(
     maxChars: Int,
   ): String {
     val orderedFiles =
-      project.files.sortedByDescending {
-        when {
-          it.relativePath == activeFilePath -> 3
-          it.relativePath.endsWith(".java") -> 2
-          it.relativePath.endsWith("AndroidManifest.xml") || it.relativePath.endsWith(".gradle") -> 1
-          else -> 0
+      project.files
+        .filterNot { it.isBinary }
+        .sortedByDescending {
+          when {
+            it.relativePath == activeFilePath -> 3
+            it.relativePath.endsWith(".kt") || it.relativePath.endsWith(".java") -> 2
+            it.relativePath.endsWith("AndroidManifest.xml") || it.relativePath.contains(".gradle") -> 1
+            else -> 0
+          }
         }
-      }
     val sb = StringBuilder()
     for (file in orderedFiles) {
       val block = "\n--- FILE: ${file.relativePath} ---\n${file.content}\n"

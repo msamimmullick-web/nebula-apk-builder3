@@ -1,25 +1,41 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.FolderCopy
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -34,13 +50,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -48,21 +68,22 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.github.BuildNotificationHelper
 import com.example.ui.components.NebulaAtmosphereBackground
 import com.example.ui.screens.AiEngineScreen
 import com.example.ui.screens.BuildCenterScreen
 import com.example.ui.screens.ChangeConfigurationDialog
+import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.FirstLaunchGeminiDialog
 import com.example.ui.screens.ProjectsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StudioEditorScreen
-import com.example.ui.theme.CyberCyan
-import com.example.ui.theme.DeepSpaceSurface
+import com.example.ui.theme.LocalNebulaGlass
 import com.example.ui.theme.NebulaIdeTheme
-import com.example.ui.theme.NeonGreen
-import com.example.ui.theme.ObsidianBg
 import com.example.viewmodel.NebulaIdeViewModel
+import kotlinx.coroutines.delay
 
+const val ROUTE_DASHBOARD = "dashboard"
 const val ROUTE_STUDIO = "studio"
 const val ROUTE_PROJECTS = "projects"
 const val ROUTE_BUILD = "build"
@@ -76,13 +97,28 @@ private data class NavDestination(
 )
 
 class MainActivity : ComponentActivity() {
+  private var latestRouteExtra: String? by mutableStateOf(null)
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
+    latestRouteExtra = intent?.getStringExtra(BuildNotificationHelper.EXTRA_NAV_ROUTE)
     setContent {
       val viewModel: NebulaIdeViewModel = viewModel()
+      LaunchedEffect(latestRouteExtra) {
+        latestRouteExtra?.let { route ->
+          viewModel.consumePendingNotificationRoute(route)
+          latestRouteExtra = null
+        }
+      }
       NebulaIdeApp(viewModel = viewModel)
     }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    latestRouteExtra = intent.getStringExtra(BuildNotificationHelper.EXTRA_NAV_ROUTE)
   }
 }
 
@@ -92,15 +128,26 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
   val prefs by viewModel.preferences.collectAsStateWithLifecycle()
   val projects by viewModel.projects.collectAsStateWithLifecycle()
   val buildHistory by viewModel.buildHistory.collectAsStateWithLifecycle()
+  val backups by viewModel.projectBackups.collectAsStateWithLifecycle()
+  val snippets by viewModel.codeSnippets.collectAsStateWithLifecycle()
+  val presets by viewModel.buildPresets.collectAsStateWithLifecycle()
   val githubStatus by viewModel.githubStatus.collectAsStateWithLifecycle()
   val hasGeminiKey by viewModel.hasGeminiKey.collectAsStateWithLifecycle()
+  val configuredProviders by viewModel.configuredAiProviders.collectAsStateWithLifecycle()
+  val hasReleaseSigning by viewModel.hasReleaseSigning.collectAsStateWithLifecycle()
   val discoveryNotice by viewModel.discoveryNotice.collectAsStateWithLifecycle()
 
   val navController = rememberNavController()
   val backStackEntry by navController.currentBackStackEntryAsState()
-  val currentRoute = backStackEntry?.destination?.route ?: ROUTE_STUDIO
+  val currentRoute = backStackEntry?.destination?.route ?: ROUTE_DASHBOARD
   val snackbarHostState = remember { SnackbarHostState() }
   var aiInitialSubTab by remember { mutableIntStateOf(0) }
+  var showSplashOverlay by remember { mutableStateOf(true) }
+
+  LaunchedEffect(Unit) {
+    delay(650L)
+    showSplashOverlay = false
+  }
 
   LaunchedEffect(uiState.snackbarMessage) {
     uiState.snackbarMessage?.let { msg ->
@@ -112,10 +159,11 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
   val destinations =
     remember {
       listOf(
-        NavDestination(ROUTE_STUDIO, "Studio", Icons.Filled.Code),
+        NavDestination(ROUTE_DASHBOARD, "Home", Icons.Filled.Home),
+        NavDestination(ROUTE_STUDIO, "Code", Icons.Filled.Code),
         NavDestination(ROUTE_PROJECTS, "Projects", Icons.Filled.FolderCopy),
         NavDestination(ROUTE_BUILD, "Build", Icons.Filled.Build),
-        NavDestination(ROUTE_AI, "AI Engine", Icons.Filled.AutoAwesome),
+        NavDestination(ROUTE_AI, "AI", Icons.Filled.AutoAwesome),
         NavDestination(ROUTE_SETTINGS, "Settings", Icons.Filled.Settings),
       )
     }
@@ -123,17 +171,30 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
   fun navigateTo(route: String) {
     if (currentRoute != route) {
       navController.navigate(route) {
-        popUpTo(ROUTE_STUDIO) { saveState = true }
+        popUpTo(ROUTE_DASHBOARD) { saveState = true }
         launchSingleTop = true
         restoreState = true
       }
     }
   }
 
+  LaunchedEffect(uiState.pendingNotificationRoute) {
+    uiState.pendingNotificationRoute?.let { r ->
+      when (r) {
+        ROUTE_BUILD, "build" -> navigateTo(ROUTE_BUILD)
+        ROUTE_AI, "ai" -> navigateTo(ROUTE_AI)
+        ROUTE_STUDIO -> navigateTo(ROUTE_STUDIO)
+      }
+      viewModel.clearPendingNotificationRoute()
+    }
+  }
+
   NebulaIdeTheme(
     accentTheme = prefs.accentTheme,
     glassOpacityPercent = prefs.glassOpacityPercent,
+    themeMode = prefs.themeMode,
   ) {
+    val glass = LocalNebulaGlass.current
     NebulaAtmosphereBackground(modifier = Modifier.fillMaxSize()) {
       BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWide = maxWidth >= 720.dp
@@ -144,13 +205,13 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
           snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
           bottomBar = {
             if (!isWide) {
-              NavigationBar(containerColor = DeepSpaceSurface.copy(alpha = 0.92f)) {
+              NavigationBar(containerColor = glass.surfaceBg.copy(alpha = 0.94f)) {
                 destinations.forEach { dest ->
                   NavigationBarItem(
                     selected = currentRoute == dest.route,
                     onClick = { navigateTo(dest.route) },
                     icon = { Icon(dest.icon, contentDescription = dest.label) },
-                    label = { Text(dest.label) },
+                    label = { Text(dest.label, maxLines = 1) },
                     modifier = Modifier.testTag("nav_${dest.route}"),
                   )
                 }
@@ -161,7 +222,7 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
           Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
             if (isWide) {
               NavigationRail(
-                containerColor = DeepSpaceSurface.copy(alpha = 0.92f),
+                containerColor = glass.surfaceBg.copy(alpha = 0.94f),
                 modifier = Modifier.fillMaxHeight(),
               ) {
                 destinations.forEach { dest ->
@@ -179,14 +240,14 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
             Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
               discoveryNotice?.let { notice ->
                 Surface(
-                  color = NeonGreen.copy(alpha = 0.14f),
+                  color = glass.primaryNeon.copy(alpha = 0.14f),
                   modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 ) {
                   Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                   ) {
-                    Text(notice, color = CyberCyan, modifier = Modifier.weight(1f))
+                    Text(notice, color = glass.secondaryNeon, modifier = Modifier.weight(1f))
                     TextButton(onClick = { viewModel.dismissDiscoveryNotice() }) { Text("Dismiss") }
                   }
                 }
@@ -194,13 +255,45 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
 
               NavHost(
                 navController = navController,
-                startDestination = ROUTE_STUDIO,
+                startDestination = ROUTE_DASHBOARD,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
               ) {
+                composable(ROUTE_DASHBOARD) {
+                  DashboardScreen(
+                    activeProject = uiState.activeProject,
+                    healthReport = uiState.insightsState.healthReport,
+                    projects = projects,
+                    recentBuilds = buildHistory,
+                    githubStatus = githubStatus,
+                    hasAiKey = hasGeminiKey || configuredProviders.isNotEmpty(),
+                    sdkCatalogState = uiState.sdkCatalogState,
+                    presets = presets,
+                    onLoadProjectIconPreview = { id -> viewModel.loadProjectIconPreview(id) },
+                    onRefreshSdkCatalog = { viewModel.refreshSdkCatalog() },
+                    onCreateConfiguredProject = { cfg, icon ->
+                      viewModel.createConfiguredProject(cfg, icon)
+                      navigateTo(ROUTE_STUDIO)
+                    },
+                    onOpenProject = { id ->
+                      viewModel.openProject(id)
+                      navigateTo(ROUTE_STUDIO)
+                    },
+                    onNavigateCode = { navigateTo(ROUTE_STUDIO) },
+                    onNavigateBuild = { navigateTo(ROUTE_BUILD) },
+                    onNavigateAi = {
+                      aiInitialSubTab = 0
+                      navigateTo(ROUTE_AI)
+                    },
+                    onNavigateProjects = { navigateTo(ROUTE_PROJECTS) },
+                    onOpenGitHubConfig = { viewModel.openChangeConfigurationSheet() },
+                  )
+                }
+
                 composable(ROUTE_STUDIO) {
                   StudioEditorScreen(
                     uiState = uiState,
                     prefs = prefs,
+                    snippets = snippets,
                     isWideScreen = isWide,
                     onToggleExplorer = { viewModel.toggleFileExplorer() },
                     onOpenFile = { viewModel.openFileTab(it) },
@@ -214,7 +307,14 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                     onUpdateFindReplace = { s, r -> viewModel.updateFindReplaceQueries(s, r) },
                     onReplaceAll = { viewModel.replaceAllInActiveTab() },
                     onCreateFile = { path, content -> viewModel.createProjectFile(path, content) },
+                    onImportBinaryAsset = { path, bytes -> viewModel.importBinaryAssetToProject(path, bytes) },
+                    onRenameOrMoveFile = { old, new -> viewModel.renameOrMoveProjectFile(old, new) },
+                    onDuplicateFile = { path -> viewModel.duplicateProjectFile(path) },
                     onDeleteFile = { path -> viewModel.deleteProjectFile(path) },
+                    onSearchProject = { q -> viewModel.searchInsideActiveProject(q) },
+                    onInsertSnippet = { code -> viewModel.insertSnippetIntoActiveTab(code) },
+                    onSaveCustomSnippet = { t, l, c, code -> viewModel.saveCustomSnippet(t, l, c, code) },
+                    onApplyIconToProject = { icon -> viewModel.applyIconToActiveProject(icon) },
                     onRunBuild = {
                       navigateTo(ROUTE_BUILD)
                       viewModel.runAndBuildApk()
@@ -229,11 +329,16 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                 composable(ROUTE_PROJECTS) {
                   ProjectsScreen(
                     projects = projects,
+                    backups = backups,
                     activeProjectId = uiState.activeProject?.id,
                     searchQuery = uiState.projectSearchQuery,
+                    sdkCatalogState = uiState.sdkCatalogState,
+                    presets = presets,
+                    onLoadProjectIconPreview = { id -> viewModel.loadProjectIconPreview(id) },
+                    onRefreshSdkCatalog = { viewModel.refreshSdkCatalog() },
                     onSearchChange = { viewModel.updateProjectSearchQuery(it) },
-                    onCreateProject = { name, pkg, mode ->
-                      viewModel.createNewProject(name, pkg, mode)
+                    onCreateConfiguredProject = { cfg, icon ->
+                      viewModel.createConfiguredProject(cfg, icon)
                       navigateTo(ROUTE_STUDIO)
                     },
                     onOpenProject = { id ->
@@ -243,6 +348,11 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                     onRenameProject = { id, newName -> viewModel.renameProject(id, newName) },
                     onDuplicateProject = { id -> viewModel.duplicateProject(id) },
                     onDeleteProject = { id -> viewModel.deleteProject(id) },
+                    onCreateBackup = { label -> viewModel.createManualProjectBackup(label) },
+                    onRestoreBackup = { bk ->
+                      viewModel.restoreProjectBackup(bk)
+                      navigateTo(ROUTE_STUDIO)
+                    },
                     onImportZip = { name, stream ->
                       viewModel.importProjectZip(name, stream)
                       navigateTo(ROUTE_STUDIO)
@@ -254,10 +364,11 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                 composable(ROUTE_BUILD) {
                   BuildCenterScreen(
                     projectName = uiState.activeProject?.name,
-                    buildModelId = prefs.buildCodingModelId,
                     githubStatus = githubStatus,
                     buildState = uiState.buildState,
                     history = buildHistory,
+                    inspectedApk = uiState.insightsState.inspectedApk,
+                    onSelectBuildType = { viewModel.setSelectedBuildType(it) },
                     onRunBuild = { viewModel.runAndBuildApk() },
                     onCancelMonitor = { viewModel.cancelBuildMonitor() },
                     onApprovePreBuildPrep = { viewModel.approvePreBuildPrepAndContinue() },
@@ -265,6 +376,7 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                     onAnalyzeFailure = { viewModel.analyzeFailedBuildWithGeminiBuildModel() },
                     onApproveFixesAndRebuild = { viewModel.approveBuildFixesAndRebuild() },
                     onDiscardFixes = { viewModel.discardBuildFixes() },
+                    onInspectApkFile = { file -> viewModel.inspectDownloadedApk(file) },
                     onDownloadArtifact = { hId, aId, name, cb ->
                       viewModel.downloadArtifact(hId, aId, name, cb)
                     },
@@ -276,22 +388,34 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                 composable(ROUTE_AI) {
                   AiEngineScreen(
                     hasGeminiKey = hasGeminiKey,
+                    configuredProviders = configuredProviders,
                     prefs = prefs,
+                    activeProject = uiState.activeProject,
                     geminiState = uiState.geminiState,
                     aiState = uiState.aiState,
                     activeFilePath = uiState.activeTabPath,
-                    onTestAndSaveKey = { key, save -> viewModel.testAndSaveGeminiApiKey(key, save) },
+                    availableVoices = uiState.voiceAvailableVoices,
+                    isVoiceSpeaking = uiState.isVoiceSpeaking,
+                    onConnectAiKeyAuto = { key, prov, save ->
+                      viewModel.connectAiApiKeyWithAutoDiscovery(key, prov, save)
+                    },
+                    onRemoveProviderKey = { prov -> viewModel.removeAiProviderKey(prov) },
                     onRefreshModels = { viewModel.refreshGeminiModels() },
-                    onProbeModelQuota = { id -> viewModel.probeModelQuota(id) },
-                    onSelectGeneralModel = { id -> viewModel.selectGeneralCodingModel(id) },
-                    onSelectBuildModel = { model -> viewModel.selectBuildCodingModel(model) },
                     onSelectAction = { action -> viewModel.selectAiAction(action) },
                     onRunAiCoding = { prompt -> viewModel.runAiCodingPrompt(prompt) },
+                    onCancelStreaming = { viewModel.cancelAiStreaming() },
                     onApplyProposedChanges = { changes ->
                       viewModel.applyProposedChanges(changes)
                       navigateTo(ROUTE_STUDIO)
                     },
+                    onUndoLastAiApply = { viewModel.undoLastAiAppliedChanges() },
                     onDiscardProposals = { viewModel.discardAiProposals() },
+                    onUpdateVoiceSettings = { en, name, spd, vol ->
+                      viewModel.updateVoiceSettings(en, name, spd, vol)
+                    },
+                    onSpeakText = { viewModel.speakText(it) },
+                    onStopSpeaking = { viewModel.stopSpeaking() },
+                    onUpdateCustomOpenAiUrl = { url, hint -> viewModel.updateCustomOpenAiEndpoint(url, hint) },
                     initialSubTab = aiInitialSubTab,
                   )
                 }
@@ -299,20 +423,27 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                 composable(ROUTE_SETTINGS) {
                   SettingsScreen(
                     githubStatus = githubStatus,
-                    hasGeminiKey = hasGeminiKey,
+                    hasGeminiKey = hasGeminiKey || configuredProviders.isNotEmpty(),
+                    hasReleaseSigning = hasReleaseSigning,
                     prefs = prefs,
+                    sdkCatalogState = uiState.sdkCatalogState,
                     onOpenChangeConfig = { viewModel.openChangeConfigurationSheet() },
                     onOpenGeminiManager = {
                       aiInitialSubTab = 1
                       navigateTo(ROUTE_AI)
                     },
-                    onUpdateEditorSettings = { fs, ai, ln, ww, ts ->
-                      viewModel.updateEditorSettings(fs, ai, ln, ww, ts)
+                    onRefreshSdkCatalog = { viewModel.refreshSdkCatalog() },
+                    onUpdateEditorSettings = { fs, ai, ln, ww, ts, fontOpt, syn, autoSave, autoSec, fold ->
+                      viewModel.updateEditorSettings(fs, ai, ln, ww, ts, fontOpt, syn, autoSave, autoSec, fold)
                     },
-                    onUpdateThemeSettings = { th, op -> viewModel.updateThemeSettings(th, op) },
-                    onUpdateBuildAndNotificationSettings = { poll, autoDl, notif ->
-                      viewModel.updateBuildAndNotificationSettings(poll, autoDl, notif)
+                    onUpdateThemeSettings = { th, op, mode ->
+                      viewModel.updateThemeSettings(th, op, mode)
                     },
+                    onUpdateBuildAndNotificationSettings = { poll, autoDl, notif, aiBuild, buildType ->
+                      viewModel.updateBuildAndNotificationSettings(poll, autoDl, notif, aiBuild, buildType)
+                    },
+                    onSaveReleaseSigning = { cfg -> viewModel.saveReleaseSigningConfig(cfg) },
+                    onClearReleaseSigning = { viewModel.clearReleaseSigningConfig() },
                     onClearVaultSecrets = { viewModel.clearAllVaultSecrets() },
                     onShowMessage = { viewModel.showMessage(it) },
                   )
@@ -325,7 +456,7 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
         if (uiState.showFirstLaunchGeminiDialog) {
           FirstLaunchGeminiDialog(
             geminiState = uiState.geminiState,
-            onTestAndSave = { key, save -> viewModel.testAndSaveGeminiApiKey(key, save) },
+            onTestAndSave = { key, save -> viewModel.connectAiApiKeyWithAutoDiscovery(key, null, save) },
             onSkip = { viewModel.dismissFirstLaunchGeminiDialog() },
           )
         }
@@ -334,12 +465,52 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
           ChangeConfigurationDialog(
             draft = uiState.changeConfigDraft,
             onUpdateDraft = { transform -> viewModel.updateChangeConfigDraft(transform) },
+            onFetchRepos = { viewModel.fetchDraftRepositories() },
+            onCreateNewRepo = { name, isPriv -> viewModel.createNewGitHubRepoFromDraft(name, isPriv) },
             onTestConnection = { viewModel.testDraftGitHubConnection() },
             onValidateRepo = { viewModel.validateDraftRepository() },
             onValidateWorkflow = { viewModel.validateDraftWorkflow() },
             onSaveNewConfiguration = { viewModel.saveValidatedNewGitHubConfiguration() },
             onCancel = { viewModel.closeChangeConfigurationSheet() },
           )
+        }
+
+        AnimatedVisibility(
+          visible = showSplashOverlay,
+          enter = fadeIn(tween(150)),
+          exit = fadeOut(tween(400)),
+        ) {
+          Box(
+            modifier = Modifier.fillMaxSize().background(glass.canvasBg),
+            contentAlignment = Alignment.Center,
+          ) {
+            Column(
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Image(
+                painter = painterResource(id = R.drawable.ic_nebula_foreground),
+                contentDescription = "Nebula IDE Logo",
+                modifier = Modifier.size(84.dp).clip(RoundedCornerShape(22.dp)),
+              )
+              Text(
+                "NEBULA IDE 2.0",
+                style = MaterialTheme.typography.headlineLarge,
+                fontWeight = FontWeight.Bold,
+                color = glass.primaryNeon,
+              )
+              Text(
+                "Android Kotlin & Java Studio",
+                style = MaterialTheme.typography.bodyMedium,
+                color = glass.textSecondary,
+              )
+              Spacer(Modifier.height(4.dp))
+              LinearProgressIndicator(
+                color = glass.secondaryNeon,
+                modifier = Modifier.size(width = 160.dp, height = 4.dp).clip(RoundedCornerShape(2.dp)),
+              )
+            }
+          }
         }
       }
     }

@@ -1,3 +1,21 @@
 <resources>
-    <string name="app_name">AFSANA</string>
+    <string name="app_name">Nebula IDE</string>
+    <string name="tagline">Android Development Studio &amp; Cloud APK Builder</string>
+    <string name="nav_dashboard">Home</string>
+    <string name="nav_studio">Code</string>
+    <string name="nav_projects">Projects</string>
+    <string name="nav_build">Build</string>
+    <string name="nav_ai">AI Studio</string>
+    <string name="nav_settings">Settings</string>
+    <string name="change_configuration">CHANGE CONFIGURATION</string>
+    <string name="run_and_build_apk">RUN &amp; BUILD APK</string>
+    <string name="build_successful">BUILD SUCCESSFUL</string>
+    <string name="download_apk">Download APK</string>
+    <string name="save_apk">Save APK</string>
+    <string name="copy_download_link">Copy APK URL</string>
+    <string name="build_logs">Build Logs</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_configured">Configured</string>
+    <string name="status_securely_stored">Securely Stored</string>
+    <string name="status_not_configured">Not Configured</string>
 </resources>

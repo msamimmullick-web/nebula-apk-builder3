@@ -20,4 +20,12 @@ data class BuildHistoryEntity(
   val localApkPath: String = "",
   val webRunUrl: String = "",
   val logSummary: String = "",
+  val buildType: String = "debug",
+  val buildVariant: String = "debug",
+  val githubRepoFullName: String = "",
+  val workflowName: String = "",
+  val startedAtMs: Long = 0L,
+  val completedAtMs: Long = 0L,
+  val durationMs: Long = 0L,
+  val parsedErrorsJson: String = "[]",
 )

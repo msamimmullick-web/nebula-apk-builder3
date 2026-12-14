@@ -1,0 +1,409 @@
+package com.example
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.ai.AiCodeValidator
+import com.example.ai.AiCodingAction
+import com.example.ai.AiProviderClient
+import com.example.ai.ChangeKind
+import com.example.ai.DiffLineType
+import com.example.ai.GeminiCodingEngine
+import com.example.ai.ProposedFileChange
+import com.example.data.db.NebulaDatabase
+import com.example.github.BuildLogParser
+import com.example.github.ErrorCategory
+import com.example.github.GitHubApiClient
+import com.example.project.LauncherIconGenerator
+import com.example.project.ProgrammingLanguage
+import com.example.project.ProjectCreationConfig
+import com.example.project.ProjectFile
+import com.example.project.ProjectInsightsEngine
+import com.example.project.ProjectMode
+import com.example.project.ProjectRepository
+import com.example.project.ProjectScaffolder
+import com.example.project.ProjectTemplate
+import com.example.project.SdkCatalogRepository
+import com.example.security.AiProviderKind
+import com.example.security.GitHubConfig
+import com.example.ui.editor.CodeEditorHelpers
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class NebulaIdeV2Test {
+
+  @Test
+  fun `room MIGRATION_1_2 preserves existing build history rows and initializes v2 tables`() =
+    runBlocking {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val dbName = "nebula_migration_test_${System.currentTimeMillis()}.db"
+      context.deleteDatabase(dbName)
+
+      // Create v1 SQLite database manually with an existing build_history row
+      val v1Helper =
+        object : SQLiteOpenHelper(context, dbName, null, 1) {
+          override fun onCreate(db: SQLiteDatabase) {
+            db.execSQL(
+              """
+              CREATE TABLE build_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                projectId TEXT NOT NULL,
+                projectName TEXT NOT NULL,
+                packageName TEXT NOT NULL,
+                versionName TEXT NOT NULL,
+                workflowRunId INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                conclusion TEXT NOT NULL,
+                artifactId INTEGER NOT NULL,
+                artifactName TEXT NOT NULL,
+                artifactSizeBytes INTEGER NOT NULL,
+                localApkPath TEXT NOT NULL,
+                webRunUrl TEXT NOT NULL,
+                logSummary TEXT NOT NULL,
+                timestampMs INTEGER NOT NULL
+              )
+              """.trimIndent(),
+            )
+            db.execSQL(
+              """
+              INSERT INTO build_history
+              (projectId, projectName, packageName, versionName, workflowRunId, status, conclusion, artifactId, artifactName, artifactSizeBytes, localApkPath, webRunUrl, logSummary, timestampMs)
+              VALUES
+              ('p1', 'LegacyApp', 'com.legacy.app', '1.0', 42, 'completed', 'success', 99, 'app-debug', 12345, '', 'https://github.com/a/b/actions/runs/42', 'OK', 1700000000000)
+              """.trimIndent(),
+            )
+          }
+
+          override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+      v1Helper.writableDatabase.close()
+
+      // Open with Room v2 + MIGRATION_1_2
+      val migratedDb =
+        Room.databaseBuilder(context, NebulaDatabase::class.java, dbName)
+          .addMigrations(NebulaDatabase.MIGRATION_1_2)
+          .allowMainThreadQueries()
+          .build()
+
+      try {
+        val builds = migratedDb.buildHistoryDao().observeAllBuilds().first()
+        assertEquals(1, builds.size)
+        assertEquals("LegacyApp", builds.first().projectName)
+        assertEquals(42L, builds.first().workflowRunId)
+        assertEquals("debug", builds.first().buildVariant)
+
+        // Verify v2 tables work seamlessly
+        migratedDb.ideV2Dao().insertSnippets(ProjectInsightsEngine.defaultSnippets())
+        assertTrue(migratedDb.ideV2Dao().countSnippets() >= 3)
+      } finally {
+        migratedDb.close()
+        context.deleteDatabase(dbName)
+      }
+    }
+
+  @Test
+  fun `sdk catalog XML parsing and compatibility rules work accurately`() {
+    val sampleXml =
+      """
+      <sdk-repository>
+        <remotePackage path="platforms;android-36"><revision><major>1</major></revision></remotePackage>
+        <remotePackage path="platforms;android-35"><revision><major>1</major></revision></remotePackage>
+        <remotePackage path="platforms;android-24"><revision><major>1</major></revision></remotePackage>
+        <remotePackage path="build-tools;36.0.0"></remotePackage>
+      </sdk-repository>
+      """.trimIndent()
+    val parsed = SdkCatalogRepository.parseSdkRepositoryXml(sampleXml)
+    assertEquals(listOf(36, 35, 24), parsed.map { it.apiLevel })
+    assertTrue(parsed.first { it.apiLevel == 36 }.isRecommended)
+    assertFalse(parsed.first { it.apiLevel == 24 }.isPreinstalledOnCloudRunner)
+
+    // Invalid combination: minSdk > targetSdk
+    val errs = SdkCatalogRepository.validateSdkCombination(minSdk = 34, compileSdk = 35, targetSdk = 30)
+    assertTrue(errs.any { it.isError })
+
+    // Valid custom SDK where compileSdk == 37 triggers cloud auto-install notice without blocking
+    val notices = SdkCatalogRepository.validateSdkCombination(minSdk = 24, compileSdk = 37, targetSdk = 37)
+    assertFalse(notices.any { it.isError })
+    assertTrue(notices.any { it.message.contains("Actions", ignoreCase = true) })
+  }
+
+  @Test
+  fun `kotlin project templates, adaptive app icon generation, binary git commit, and insights engine`() =
+    runBlocking {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val repo = ProjectRepository(context)
+
+      // Generate sample PNG bytes in memory
+      val srcBitmap = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+      Canvas(srcBitmap).drawColor(Color.CYAN)
+      val pngBytes =
+        ByteArrayOutputStream().use { bos ->
+          srcBitmap.compress(Bitmap.CompressFormat.PNG, 100, bos)
+          bos.toByteArray()
+        }
+
+      val generatedIcon = LauncherIconGenerator.generateFromPngBytes(pngBytes, "#0A0F1D", 1.1f)
+      assertNotNull(generatedIcon)
+      assertTrue(generatedIcon!!.files.any { it.relativePath == "app/src/main/res/drawable/ic_launcher_foreground.png" && it.isBinary })
+      assertTrue(generatedIcon.files.any { it.relativePath == "app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" })
+      assertTrue(generatedIcon.files.any { it.relativePath == "app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png" && it.isBinary })
+
+      val kotlinProj =
+        repo.createProject(
+          config =
+            ProjectCreationConfig(
+              name = "NebulaWeather",
+              packageName = "com.weather.nebula",
+              applicationId = "com.weather.nebula",
+              mode = ProjectMode.FULL_PROJECT,
+              language = ProgrammingLanguage.KOTLIN,
+              template = ProjectTemplate.API_CLIENT,
+              minSdk = 24,
+              compileSdk = 36,
+              targetSdk = 36,
+            ),
+          iconResources = generatedIcon,
+        )
+
+      assertEquals(ProgrammingLanguage.KOTLIN, kotlinProj.programmingLanguage)
+      assertTrue(kotlinProj.hasCustomIcon)
+      assertTrue(kotlinProj.files.any { it.relativePath.endsWith("MainActivity.kt") })
+      // Must have removed conflicting ic_launcher_foreground.xml when ic_launcher_foreground.png is present
+      assertFalse(kotlinProj.files.any { it.relativePath == "app/src/main/res/drawable/ic_launcher_foreground.xml" })
+      assertNotNull(repo.loadProjectIconPreviewBytes(kotlinProj.id))
+
+      // Verify all templates generate valid projects
+      ProjectTemplate.entries.forEach { tpl ->
+        val files =
+          ProjectScaffolder.createProjectFiles(
+            ProjectCreationConfig(
+              name = "Tpl${tpl.name}",
+              packageName = "com.tpl.app",
+              applicationId = "com.tpl.app",
+              language = if (tpl == ProjectTemplate.JAVA_APP) ProgrammingLanguage.JAVA else ProgrammingLanguage.KOTLIN,
+              template = tpl,
+            ),
+          )
+        assertTrue("Template $tpl should produce MainActivity", files.any { it.fileName.startsWith("MainActivity.") })
+      }
+
+      // Insights Engine: Health score, symbols, dependencies, permissions, search
+      val health = ProjectInsightsEngine.computeHealthReport(kotlinProj)
+      assertTrue("Health score should be high for clean project", health.score >= 80)
+      assertTrue(ProjectInsightsEngine.inspectDependencies(kotlinProj).isNotEmpty())
+      assertTrue(ProjectInsightsEngine.inspectManifestPermissions(kotlinProj).isNotEmpty())
+      assertTrue(ProjectInsightsEngine.extractProjectSymbols(kotlinProj).any { it.name == "MainActivity" })
+      assertTrue(ProjectInsightsEngine.searchAcrossProject(kotlinProj, "MainActivity").isNotEmpty())
+
+      // Verify GitHub binary blob commit payload preserves base64 PNG content
+      val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+      var sawBinaryBlob = false
+      server.createContext("/repos/u/r/git/ref/heads/main") { ex ->
+        val b = """{"object":{"sha":"c1"}}""".toByteArray()
+        ex.sendResponseHeaders(200, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/commits/c1") { ex ->
+        val b = """{"tree":{"sha":"t1"}}""".toByteArray()
+        ex.sendResponseHeaders(200, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/blobs") { ex ->
+        val reqBody = ex.requestBody.bufferedReader().readText()
+        if (reqBody.contains("iVBOR")) sawBinaryBlob = true // PNG magic header in base64
+        val b = """{"sha":"b1"}""".toByteArray()
+        ex.sendResponseHeaders(201, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/trees") { ex ->
+        val b = """{"sha":"t2"}""".toByteArray()
+        ex.sendResponseHeaders(201, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/commits") { ex ->
+        val b = """{"sha":"c2"}""".toByteArray()
+        ex.sendResponseHeaders(201, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.createContext("/repos/u/r/git/refs/heads/main") { ex ->
+        val b = """{"ref":"refs/heads/main"}""".toByteArray()
+        ex.sendResponseHeaders(200, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      server.start()
+      try {
+        val gh = GitHubApiClient(apiBaseUrl = "http://127.0.0.1:${server.address.port}")
+        val cfg = GitHubConfig(personalAccessToken = "tok", repositoryOwner = "u", repositoryName = "r", branchName = "main")
+        val commitRes = gh.uploadProjectCommit(cfg, kotlinProj.files, "Upload binary icon test")
+        assertTrue(commitRes.isSuccess)
+        assertTrue("PNG binary icon base64 must be uploaded in Git blob", sawBinaryBlob)
+      } finally {
+        server.stop(0)
+      }
+    }
+
+  @Test
+  fun `ai auto-discovery across providers, honest paid reporting, sse streaming, and validator`() =
+    runBlocking {
+      val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+      // 1. OpenRouter mock with 1 free coding model & 1 paid model
+      server.createContext("/openrouter/models") { ex ->
+        val b =
+          """
+          {
+            "data": [
+              {"id":"qwen/qwen-2.5-coder-32b-instruct:free","name":"Qwen 2.5 Coder Free","context_length":32768,"pricing":{"prompt":"0","completion":"0"}},
+              {"id":"anthropic/claude-sonnet-4","name":"Claude Sonnet 4","context_length":200000,"pricing":{"prompt":"0.000003","completion":"0.000015"}}
+            ]
+          }
+          """.trimIndent().toByteArray()
+        ex.sendResponseHeaders(200, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      // 2. Paid-only OpenAI-compatible mock -> must honestly say no free model available
+      server.createContext("/paidonly/models") { ex ->
+        val b =
+          """
+          {
+            "data": [
+              {"id":"gpt-4o","name":"GPT-4o","pricing":{"prompt":"0.000005"}}
+            ]
+          }
+          """.trimIndent().toByteArray()
+        ex.sendResponseHeaders(200, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+      // 3. Gemini SSE streaming mock
+      server.createContext("/v1beta/models/gemini-2.5-flash:streamGenerateContent") { ex ->
+        val ssePayload =
+          """
+          data: {"candidates":[{"content":{"parts":[{"text":"{\"explanation\":\"Updated Activity\",\"changes\":[{\"path\":\"app/src/main/java/com/a/MainActivity.kt\","}]}}]}
+          
+          data: {"candidates":[{"content":{"parts":[{"text":"\"kind\":\"MODIFIED\",\"summary\":\"Add greeting\",\"content\":\"package com.a\nclass MainActivity {}\"}]}"}]}}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":25}}
+          
+          """.trimIndent().toByteArray()
+        ex.responseHeaders.add("Content-Type", "text/event-stream")
+        ex.sendResponseHeaders(200, ssePayload.size.toLong())
+        ex.responseBody.use { it.write(ssePayload) }
+      }
+      server.start()
+
+      try {
+        val base = "http://127.0.0.1:${server.address.port}"
+        val client =
+          AiProviderClient(
+            geminiBaseUrl = "$base/v1beta",
+            openRouterBaseUrl = "$base/openrouter",
+          )
+
+        // OpenRouter auto-selects the free coding model
+        val orRes = client.discoverAndAutoSelect("sk-or-v1-test123", AiProviderKind.OPENROUTER).getOrThrow()
+        assertEquals("qwen/qwen-2.5-coder-32b-instruct:free", orRes.selectedModel?.id)
+        assertFalse(orRes.noFreeModelAvailable)
+
+        // Paid-only provider reports noFreeModelAvailable truthfully
+        val paidRes =
+          client.discoverAndAutoSelect(
+            apiKey = "sk-paidtest",
+            providerOverride = AiProviderKind.OPENAI_COMPATIBLE,
+            customOpenAiBaseUrl = "$base/paidonly",
+          ).getOrThrow()
+        assertTrue(paidRes.noFreeModelAvailable)
+        assertEquals(null, paidRes.selectedModel)
+
+        // Streaming engine + Pre-apply validator
+        val engine = GeminiCodingEngine(com.example.ai.GeminiApiClient(), client)
+        val project =
+          ProjectRepository(ApplicationProvider.getApplicationContext()).createProject(
+            ProjectCreationConfig(name = "StreamTest", packageName = "com.a", applicationId = "com.a"),
+          )
+        val chunks = mutableListOf<String>()
+        val streamRes =
+          engine.runStreamingCodingTask(
+            provider = AiProviderKind.GOOGLE_GEMINI,
+            apiKey = "AIzaTestKey",
+            candidateModelIds = listOf("gemini-2.5-flash"),
+            customBaseUrl = "$base/paidonly",
+            action = AiCodingAction.GENERATE_CODE,
+            userInstruction = "Update MainActivity",
+            project = project,
+            activeFilePath = project.mainActivityPath,
+            onStreamChunk = { partial, _ -> chunks.add(partial) },
+          )
+        assertTrue(streamRes.isSuccess)
+        assertTrue(chunks.isNotEmpty())
+        assertEquals(1, streamRes.getOrThrow().proposedChanges.size)
+        assertNotNull(streamRes.getOrThrow().validationReport)
+
+        // Pre-apply validator rejects path traversal & computes clean line diff
+        val unsafeValidation =
+          AiCodeValidator.validateProposedChanges(
+            project,
+            listOf(ProposedFileChange("../secret", null, "hack", "bad", ChangeKind.NEW)),
+          )
+        assertFalse(unsafeValidation.isReadyToApply)
+
+        val diff = AiCodeValidator.computeLineDiff("line1\nline2", "line1\nline2_mod\nline3")
+        assertTrue(diff.any { it.type == DiffLineType.REMOVED && it.text == "line2" })
+        assertTrue(diff.any { it.type == DiffLineType.ADDED && it.text == "line3" })
+      } finally {
+        server.stop(0)
+      }
+    }
+
+  @Test
+  fun `build log parser extracts categorized errors, stack traces, and editor code helpers work`() {
+    val rawLogs =
+      """
+      === 1_Compile Release.txt ===
+      2026-12-14T10:00:01Z e: file:///work/app/src/main/java/com/demo/MainActivity.kt:14:9 Unresolved reference 'missingFn'.
+      2026-12-14T10:00:02Z app/src/main/java/com/demo/Helper.java:8: error: ';' expected
+      2026-12-14T10:00:03Z app/src/main/res/layout/activity_main.xml:5: error: resource color/missing_bg not found.
+      2026-12-14T10:00:04Z Could not resolve com.fake:missing:1.0.0.
+      2026-12-14T10:00:05Z Failed to find target with hash string 'android-39'
+      2026-12-14T10:00:06Z > Task :app:compileDebugKotlin FAILED
+      Caused by: java.lang.IllegalStateException: Build failed
+          at com.android.build.Task.run(Task.java:42)
+      """.trimIndent()
+
+    val parsed = BuildLogParser.parseBuildLogs(rawLogs)
+    assertTrue(parsed.any { it.category == ErrorCategory.KOTLIN && it.lineNumber == 14 })
+    assertTrue(parsed.any { it.category == ErrorCategory.JAVA && it.lineNumber == 8 })
+    assertTrue(parsed.any { it.category == ErrorCategory.XML && it.lineNumber == 5 })
+    assertTrue(parsed.any { it.category == ErrorCategory.DEPENDENCY })
+    assertTrue(parsed.any { it.category == ErrorCategory.SDK })
+    assertTrue(BuildLogParser.formatAllErrorsForCopy(parsed).contains("Kotlin"))
+    assertTrue(BuildLogParser.extractStackTraces(rawLogs).contains("IllegalStateException"))
+
+    val json = BuildLogParser.toJson(parsed)
+    val restored = BuildLogParser.fromJson(json)
+    assertEquals(parsed.size, restored.size)
+
+    // Code folding & bracket matching helper check
+    val code = "class Demo {\n  fun hello() {\n    println(\"hi\")\n  }\n}"
+    val folds = CodeEditorHelpers.findFoldableRegions(code)
+    assertEquals(2, folds.size)
+    val match = CodeEditorHelpers.findMatchingBracket(code, code.indexOf('{'))
+    assertNotNull(match)
+    assertEquals(1, match!!.openLine)
+    assertEquals(5, match.closeLine)
+  }
+}

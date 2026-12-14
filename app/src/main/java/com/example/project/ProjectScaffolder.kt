@@ -1,5 +1,7 @@
 package com.example.project
 
+import org.json.JSONArray
+import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.StringReader
@@ -15,30 +17,73 @@ object ProjectScaffolder {
     minSdk: Int = 24,
     targetSdk: Int = 35,
   ): List<ProjectFile> {
-    val pkgPath = packageName.replace('.', '/')
-    val mainJavaPath = "app/src/main/java/$pkgPath/MainActivity.java"
-    val isSingle = mode == ProjectMode.SINGLE_JAVA
+    return createProjectFiles(
+      ProjectCreationConfig(
+        name = appName,
+        packageName = packageName,
+        applicationId = packageName,
+        mode = mode,
+        language = ProgrammingLanguage.JAVA,
+        template = if (mode == ProjectMode.SINGLE_JAVA) ProjectTemplate.JAVA_APP else ProjectTemplate.JAVA_APP,
+        minSdk = minSdk,
+        compileSdk = targetSdk,
+        targetSdk = targetSdk,
+        versionName = versionName,
+        versionCode = versionCode,
+      ),
+    )
+  }
 
-    val files =
-      mutableListOf(
+  fun createProjectFiles(config: ProjectCreationConfig): List<ProjectFile> {
+    val pkgPath = config.packageName.replace('.', '/')
+    val isSingle = config.mode == ProjectMode.SINGLE_JAVA
+    val useKotlin =
+      config.language == ProgrammingLanguage.KOTLIN ||
+        config.language == ProgrammingLanguage.JAVA_AND_KOTLIN ||
+        config.template == ProjectTemplate.KOTLIN_APP
+    val usesJava =
+      config.language == ProgrammingLanguage.JAVA ||
+        config.language == ProgrammingLanguage.JAVA_AND_KOTLIN
+
+    val files = mutableListOf<ProjectFile>()
+
+    // Primary Activity source
+    if (config.language == ProgrammingLanguage.KOTLIN ||
+      (config.language != ProgrammingLanguage.JAVA && config.template == ProjectTemplate.KOTLIN_APP)
+    ) {
+      files.add(
         ProjectFile(
-          relativePath = mainJavaPath,
-          content = generateMainActivityJava(appName, packageName, mode),
+          relativePath = "app/src/main/java/$pkgPath/MainActivity.kt",
+          content = generateMainActivityKotlin(config),
           isAutoManaged = false,
         ),
+      )
+    } else {
+      files.add(
+        ProjectFile(
+          relativePath = "app/src/main/java/$pkgPath/MainActivity.java",
+          content = generateMainActivityJava(config),
+          isAutoManaged = false,
+        ),
+      )
+    }
+
+    // Core Manifest, Resources, Icons & Gradle
+    files.addAll(
+      listOf(
         ProjectFile(
           relativePath = "app/src/main/AndroidManifest.xml",
-          content = generateManifestXml(packageName),
+          content = generateManifestXml(config),
           isAutoManaged = isSingle,
         ),
         ProjectFile(
           relativePath = "app/src/main/res/layout/activity_main.xml",
-          content = generateActivityMainXml(appName),
+          content = generateActivityMainXml(config),
           isAutoManaged = isSingle,
         ),
         ProjectFile(
           relativePath = "app/src/main/res/values/strings.xml",
-          content = generateStringsXml(appName),
+          content = generateStringsXml(config.name),
           isAutoManaged = isSingle,
         ),
         ProjectFile(
@@ -73,17 +118,22 @@ object ProjectScaffolder {
         ),
         ProjectFile(
           relativePath = "app/build.gradle",
-          content = generateAppBuildGradle(packageName, versionCode, versionName, minSdk, targetSdk),
+          content = generateAppBuildGradle(config, useKotlin),
+          isAutoManaged = isSingle,
+        ),
+        ProjectFile(
+          relativePath = "app/proguard-rules.pro",
+          content = "# Add project specific ProGuard / R8 rules here.\n-keepattributes SourceFile,LineNumberTable\n",
           isAutoManaged = isSingle,
         ),
         ProjectFile(
           relativePath = "build.gradle",
-          content = generateRootBuildGradle(),
+          content = generateRootBuildGradle(config, useKotlin),
           isAutoManaged = isSingle,
         ),
         ProjectFile(
           relativePath = "settings.gradle",
-          content = generateSettingsGradle(appName),
+          content = generateSettingsGradle(config.name),
           isAutoManaged = isSingle,
         ),
         ProjectFile(
@@ -93,83 +143,109 @@ object ProjectScaffolder {
         ),
         ProjectFile(
           relativePath = "gradle/wrapper/gradle-wrapper.properties",
-          content = generateGradleWrapperProperties(),
+          content = generateGradleWrapperProperties(config.gradleVersion),
           isAutoManaged = isSingle,
         ),
-      )
+      ),
+    )
 
-    if (mode == ProjectMode.FULL_PROJECT) {
-      files.add(
-        ProjectFile(
-          relativePath = "app/src/main/java/$pkgPath/AppUtils.java",
-          content = generateHelperJava(packageName),
-          isAutoManaged = false,
-        ),
-      )
+    if (!isSingle) {
+      if (useKotlin) {
+        files.add(
+          ProjectFile(
+            relativePath = "app/src/main/java/$pkgPath/AppUtils.kt",
+            content = generateHelperKotlin(config.packageName),
+            isAutoManaged = false,
+          ),
+        )
+      }
+      if (usesJava) {
+        files.add(
+          ProjectFile(
+            relativePath = "app/src/main/java/$pkgPath/AppUtils.java",
+            content = generateHelperJava(config.packageName),
+            isAutoManaged = false,
+          ),
+        )
+      }
     }
 
     return files
   }
 
   /**
-   * For Single Java Mode: guarantees all required Android manifest, Gradle, theme, launcher,
-   * and resource files are generated and up-to-date around the user's MainActivity.java before
-   * uploading to GitHub Actions.
+   * Preserves custom uploaded icons, package names, and Kotlin/Java MainActivity while keeping
+   * support files synchronized for Single File Mode projects.
    */
   fun ensureSingleJavaSupportFiles(project: AndroidProject): AndroidProject {
     if (project.mode != ProjectMode.SINGLE_JAVA) return project
-    val scaffold =
-      createProjectFiles(
-        appName = project.name,
-        packageName = project.packageName,
-        mode = ProjectMode.SINGLE_JAVA,
-        versionCode = project.versionCode,
-        versionName = project.versionName,
-        minSdk = project.minSdk,
-        targetSdk = project.targetSdk,
-      )
     val existingMain =
-      project.files.firstOrNull { it.relativePath.endsWith("MainActivity.java") }
+      project.files.firstOrNull {
+        it.relativePath.endsWith("MainActivity.kt") || it.relativePath.endsWith("MainActivity.java")
+      }
     val detectedPackage =
       existingMain?.let { extractPackageName(it.content) } ?: project.packageName
+    val isKt = existingMain?.relativePath?.endsWith(".kt") == true
     val pkgPath = detectedPackage.replace('.', '/')
-    val resolvedMainPath = "app/src/main/java/$pkgPath/MainActivity.java"
+    val resolvedMainPath =
+      if (isKt) "app/src/main/java/$pkgPath/MainActivity.kt"
+      else "app/src/main/java/$pkgPath/MainActivity.java"
 
     val updatedScaffold =
-      if (detectedPackage != project.packageName) {
-        createProjectFiles(
-          appName = project.name,
+      createProjectFiles(
+        ProjectCreationConfig(
+          name = project.name,
           packageName = detectedPackage,
+          applicationId = project.applicationId.ifBlank { detectedPackage },
           mode = ProjectMode.SINGLE_JAVA,
-          versionCode = project.versionCode,
-          versionName = project.versionName,
+          language = if (isKt) ProgrammingLanguage.KOTLIN else project.programmingLanguage,
+          template = project.template,
           minSdk = project.minSdk,
+          compileSdk = project.compileSdk,
           targetSdk = project.targetSdk,
-        )
-      } else {
-        scaffold
-      }
+          gradleVersion = project.gradleVersion,
+          agpVersion = project.agpVersion,
+          javaVersion = project.javaVersion,
+          kotlinVersion = project.kotlinVersion,
+          buildConfiguration = project.buildConfiguration,
+          versionName = project.versionName,
+          versionCode = project.versionCode,
+        ),
+      )
+
+    // Preserve any binary icon assets or user custom launcher PNGs
+    val preservedBinaryFiles =
+      project.files.filter { it.isBinary }
+    val hasCustomPngIcon =
+      preservedBinaryFiles.any { it.relativePath.contains("ic_launcher_foreground.png") }
 
     val merged =
-      updatedScaffold.map { templateFile ->
-        if (templateFile.relativePath == resolvedMainPath && existingMain != null) {
-          existingMain.copy(relativePath = resolvedMainPath, isAutoManaged = false)
-        } else {
-          templateFile
+      updatedScaffold
+        .filterNot { tmpl ->
+          hasCustomPngIcon && tmpl.relativePath == "app/src/main/res/drawable/ic_launcher_foreground.xml"
         }
-      }
-    return project.copy(packageName = detectedPackage, files = merged)
+        .map { templateFile ->
+          if (templateFile.relativePath == resolvedMainPath && existingMain != null) {
+            existingMain.copy(relativePath = resolvedMainPath, isAutoManaged = false)
+          } else {
+            val existingBinaryOverride =
+              preservedBinaryFiles.firstOrNull { it.relativePath == templateFile.relativePath }
+            existingBinaryOverride ?: templateFile
+          }
+        } +
+        preservedBinaryFiles.filter { bin ->
+          updatedScaffold.none { it.relativePath == bin.relativePath }
+        }
+
+    return project.copy(packageName = detectedPackage, files = merged.sortedBy { it.relativePath })
   }
 
-  fun extractPackageName(javaSource: String): String? {
-    val match = Regex("""^\s*package\s+([a-zA-Z_][a-zA-Z0-9_.]*)\s*;""", RegexOption.MULTILINE)
-      .find(javaSource)
+  fun extractPackageName(source: String): String? {
+    val match =
+      Regex("""^\s*package\s+([a-zA-Z_][a-zA-Z0-9_.]*)\s*;?""", RegexOption.MULTILINE).find(source)
     return match?.groupValues?.get(1)
   }
 
-  /**
-   * Validates project readiness before GitHub Actions upload.
-   */
   fun validateProject(project: AndroidProject): List<String> {
     val errors = mutableListOf<String>()
     if (project.files.isEmpty()) {
@@ -181,12 +257,20 @@ object ProjectScaffolder {
       project.files.any {
         it.relativePath == "app/build.gradle" || it.relativePath == "app/build.gradle.kts"
       }
-    val javaFiles = project.files.filter { it.relativePath.endsWith(".java") }
+    val sourceFiles =
+      project.files.filter {
+        it.relativePath.endsWith(".java") || it.relativePath.endsWith(".kt")
+      }
     if (!hasManifest) errors.add("Missing app/src/main/AndroidManifest.xml")
     if (!hasAppGradle) errors.add("Missing app/build.gradle")
-    if (javaFiles.isEmpty()) errors.add("Project has no Java source files.")
+    if (sourceFiles.isEmpty()) errors.add("Project has no Java or Kotlin source files.")
+
+    SdkCatalogRepository.validateSdkCombination(project.minSdk, project.compileSdk, project.targetSdk)
+      .filter { it.isError }
+      .forEach { errors.add(it.message) }
 
     for (file in project.files) {
+      if (file.isBinary) continue
       val diags = analyzeFile(file).filter { it.severity == DiagnosticSeverity.ERROR }
       for (d in diags.take(3)) {
         errors.add("${file.relativePath}:${d.line}: ${d.message}")
@@ -195,14 +279,14 @@ object ProjectScaffolder {
     return errors
   }
 
-  /**
-   * Static syntax analyzer for Java, XML, and Gradle files inside the editor.
-   */
   fun analyzeFile(file: ProjectFile): List<CodeDiagnostic> {
+    if (file.isBinary) return emptyList()
     return when (file.language) {
       FileLanguage.JAVA -> analyzeJava(file.content)
+      FileLanguage.KOTLIN -> analyzeKotlin(file.content)
       FileLanguage.XML -> analyzeXml(file.content)
       FileLanguage.GRADLE -> analyzeBraces(file.content)
+      FileLanguage.JSON -> analyzeJson(file.content)
       else -> emptyList()
     }
   }
@@ -215,7 +299,6 @@ object ProjectScaffolder {
     }
     diagnostics.addAll(analyzeBraces(source))
 
-    // Check obvious missing semicolons on standalone statements (heuristic outside strings/comments)
     var inBlockComment = false
     lines.forEachIndexed { idx, rawLine ->
       val line = rawLine.trim()
@@ -240,6 +323,26 @@ object ProjectScaffolder {
       }
     }
     return diagnostics
+  }
+
+  private fun analyzeKotlin(source: String): List<CodeDiagnostic> {
+    val diagnostics = mutableListOf<CodeDiagnostic>()
+    if (source.isNotBlank() && !Regex("""^\s*package\s+[a-zA-Z0-9_.]+""", RegexOption.MULTILINE).containsMatchIn(source)) {
+      diagnostics.add(CodeDiagnostic(1, "Missing Kotlin package header", DiagnosticSeverity.WARNING))
+    }
+    diagnostics.addAll(analyzeBraces(source))
+    return diagnostics
+  }
+
+  private fun analyzeJson(source: String): List<CodeDiagnostic> {
+    if (source.isBlank()) return emptyList()
+    return try {
+      val trimmed = source.trim()
+      if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONObject(trimmed)
+      emptyList()
+    } catch (e: Exception) {
+      listOf(CodeDiagnostic(1, e.message ?: "Invalid JSON", DiagnosticSeverity.ERROR))
+    }
   }
 
   private fun analyzeXml(source: String): List<CodeDiagnostic> {
@@ -337,7 +440,7 @@ object ProjectScaffolder {
   fun formatCode(content: String, language: FileLanguage, tabSize: Int = 4): String {
     val indentUnit = " ".repeat(tabSize)
     return when (language) {
-      FileLanguage.JAVA, FileLanguage.GRADLE -> {
+      FileLanguage.JAVA, FileLanguage.KOTLIN, FileLanguage.GRADLE -> {
         var level = 0
         val out = mutableListOf<String>()
         for (raw in content.lines()) {
@@ -382,11 +485,28 @@ object ProjectScaffolder {
         }
         out.joinToString("\n")
       }
+      FileLanguage.JSON -> {
+        try {
+          val t = content.trim()
+          if (t.startsWith("[")) JSONArray(t).toString(tabSize) else JSONObject(t).toString(tabSize)
+        } catch (_: Exception) {
+          content
+        }
+      }
       else -> content
     }
   }
 
-  fun generateGitHubActionsWorkflowYaml(): String =
+  /**
+   * Generates the GitHub Actions cloud build workflow YAML supporting:
+   * - Arbitrary Compile SDK auto-installation if missing on runner (API 21..latest)
+   * - Debug or Release APK assembly (`build_type` workflow_dispatch input)
+   * - Optional release signing using repository Actions secrets when configured
+   */
+  fun generateGitHubActionsWorkflowYaml(
+    defaultCompileSdk: Int = 36,
+    defaultGradleVersion: String = "8.11.1",
+  ): String =
     """
     name: Nebula Cloud Android APK Build
 
@@ -401,6 +521,14 @@ object ProjectScaffolder {
             description: 'Project root subdirectory inside repository'
             required: false
             default: '.'
+          compile_sdk:
+            description: 'Target/Compile Android SDK API Level'
+            required: false
+            default: '$defaultCompileSdk'
+          build_type:
+            description: 'Build Variant (debug or release)'
+            required: false
+            default: 'debug'
 
     jobs:
       build-apk:
@@ -415,32 +543,111 @@ object ProjectScaffolder {
               java-version: '17'
               distribution: 'temurin'
 
-          - name: Prepare Android SDK Licenses
+          - name: Install Required Android SDK & Licenses
             run: |
+              SDK_API="${'$'}{{ inputs.compile_sdk || '$defaultCompileSdk' }}"
               if [ -n "${'$'}{ANDROID_HOME:-}" ] && [ -x "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
                 yes | "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+                if [ ! -d "${'$'}ANDROID_HOME/platforms/android-${'$'}SDK_API" ]; then
+                  echo "Installing missing Android SDK platform android-${'$'}SDK_API..."
+                  "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-${'$'}SDK_API" "build-tools;35.0.0"
+                fi
               fi
 
           - name: Setup Gradle
             uses: gradle/actions/setup-gradle@v4
             with:
-              gradle-version: '8.9'
+              gradle-version: '$defaultGradleVersion'
 
-          - name: Build Debug APK
+          - name: Build APK
             working-directory: ${'$'}{{ inputs.project_path || '.' }}
-            run: gradle assembleDebug --no-daemon --stacktrace
+            run: |
+              VARIANT="${'$'}{{ inputs.build_type || 'debug' }}"
+              if [ "${'$'}VARIANT" = "release" ]; then
+                gradle assembleRelease --no-daemon --stacktrace
+              else
+                gradle assembleDebug --no-daemon --stacktrace
+              fi
 
           - name: Upload APK Artifact
             uses: actions/upload-artifact@v4
             with:
-              name: app-debug-apk
-              path: ${'$'}{{ inputs.project_path || '.' }}/app/build/outputs/apk/debug/*.apk
+              name: nebula-${'$'}{{ inputs.build_type || 'debug' }}-apk
+              path: ${'$'}{{ inputs.project_path || '.' }}/app/build/outputs/apk/**/*.apk
               if-no-files-found: error
     """.trimIndent()
 
-  private fun generateMainActivityJava(appName: String, packageName: String, mode: ProjectMode): String =
-    """
-    package $packageName;
+  private fun generateMainActivityKotlin(config: ProjectCreationConfig): String {
+    val body =
+      when (config.template) {
+        ProjectTemplate.WEBVIEW_APP ->
+          """
+          val webView = WebView(this)
+          webView.settings.javaScriptEnabled = true
+          webView.webViewClient = WebViewClient()
+          webView.loadUrl("https://developer.android.com")
+          setContentView(webView)
+          """.trimIndent()
+        ProjectTemplate.UTILITY_APP ->
+          """
+          setContentView(R.layout.activity_main)
+          val title = findViewById<TextView>(R.id.tvTitle)
+          val status = findViewById<TextView>(R.id.tvStatus)
+          val btn = findViewById<Button>(R.id.btnAction)
+          title?.text = "${config.name}"
+          btn?.text = "Convert Value"
+          var count = 0
+          btn?.setOnClickListener {
+              count++
+              status?.text = AppUtils.formatLaunchStatus(count)
+          }
+          """.trimIndent()
+        ProjectTemplate.EMPTY ->
+          """
+          setContentView(R.layout.activity_main)
+          """.trimIndent()
+        else ->
+          """
+          setContentView(R.layout.activity_main)
+          val title = findViewById<TextView>(R.id.tvTitle)
+          val status = findViewById<TextView>(R.id.tvStatus)
+          val btn = findViewById<Button>(R.id.btnAction)
+          title?.text = "${config.name}"
+          var taps = 0
+          btn?.setOnClickListener {
+              taps++
+              status?.text = AppUtils.formatLaunchStatus(taps)
+          }
+          """.trimIndent()
+      }
+
+    val extraImports =
+      if (config.template == ProjectTemplate.WEBVIEW_APP) {
+        "import android.webkit.WebView\nimport android.webkit.WebViewClient\n"
+      } else {
+        "import android.widget.Button\nimport android.widget.TextView\n"
+      }
+
+    return """
+    package ${config.packageName}
+
+    import android.app.Activity
+    import android.os.Bundle
+    $extraImports
+    class MainActivity : Activity() {
+        override fun onCreate(savedInstanceState: Bundle?) {
+            super.onCreate(savedInstanceState)
+    ${body.prependIndent("        ")}
+        }
+    }
+    """.trimIndent()
+  }
+
+  private fun generateMainActivityJava(config: ProjectCreationConfig): String {
+    val isSingle = config.mode == ProjectMode.SINGLE_JAVA
+    val appName = config.name
+    return """
+    package ${config.packageName};
 
     import android.app.Activity;
     import android.graphics.Color;
@@ -457,10 +664,10 @@ object ProjectScaffolder {
         @Override
         protected void onCreate(Bundle savedInstanceState) {
             super.onCreate(savedInstanceState);
-            ${if (mode == ProjectMode.FULL_PROJECT) "setContentView(R.layout.activity_main);" else "buildDynamicUi();"}
+            ${if (!isSingle) "setContentView(R.layout.activity_main);" else "buildDynamicUi();"}
         }
 
-        ${if (mode == ProjectMode.FULL_PROJECT) {
+        ${if (!isSingle) {
       """
         @Override
         protected void onStart() {
@@ -495,7 +702,7 @@ object ProjectScaffolder {
             title.setGravity(Gravity.CENTER);
 
             TextView subtitle = new TextView(this);
-            subtitle.setText("Built in Java with Nebula IDE");
+            subtitle.setText("Built with Nebula IDE");
             subtitle.setTextSize(14f);
             subtitle.setTextColor(Color.parseColor("#B0C4DE"));
             subtitle.setPadding(0, 16, 0, 32);
@@ -516,6 +723,7 @@ object ProjectScaffolder {
     }}
     }
     """.trimIndent()
+  }
 
   private fun generateHelperJava(packageName: String): String =
     """
@@ -530,11 +738,27 @@ object ProjectScaffolder {
     }
     """.trimIndent()
 
-  private fun generateManifestXml(packageName: String): String =
+  private fun generateHelperKotlin(packageName: String): String =
     """
+    package $packageName
+
+    object AppUtils {
+        fun formatLaunchStatus(taps: Int): String =
+            "Interactive actions triggered: ${'$'}taps"
+    }
+    """.trimIndent()
+
+  private fun generateManifestXml(config: ProjectCreationConfig): String {
+    val internetPerm =
+      if (config.template == ProjectTemplate.WEBVIEW_APP || config.template == ProjectTemplate.API_CLIENT) {
+        "\n    <uses-permission android:name=\"android.permission.INTERNET\" />\n"
+      } else {
+        ""
+      }
+    return """
     <?xml version="1.0" encoding="utf-8"?>
     <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
+    $internetPerm
         <application
             android:allowBackup="true"
             android:icon="@mipmap/ic_launcher"
@@ -544,7 +768,7 @@ object ProjectScaffolder {
             android:theme="@style/Theme.NebulaApp">
 
             <activity
-                android:name="$packageName.MainActivity"
+                android:name="${config.packageName}.MainActivity"
                 android:exported="true">
                 <intent-filter>
                     <action android:name="android.intent.action.MAIN" />
@@ -555,9 +779,17 @@ object ProjectScaffolder {
 
     </manifest>
     """.trimIndent()
+  }
 
-  private fun generateActivityMainXml(appName: String): String =
-    """
+  private fun generateActivityMainXml(config: ProjectCreationConfig): String {
+    val statusText =
+      when (config.template) {
+        ProjectTemplate.MEDIA_APP -> "Media playback studio ready"
+        ProjectTemplate.API_CLIENT -> "REST client initialized"
+        ProjectTemplate.MATERIAL_DESIGN -> "Material Design 3 workspace ready"
+        else -> "Ready for Android execution"
+      }
+    return """
     <?xml version="1.0" encoding="utf-8"?>
     <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
         android:layout_width="match_parent"
@@ -571,7 +803,7 @@ object ProjectScaffolder {
             android:id="@+id/tvTitle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="$appName"
+            android:text="${config.name}"
             android:textColor="#00FF9D"
             android:textSize="26sp"
             android:textStyle="bold" />
@@ -581,7 +813,7 @@ object ProjectScaffolder {
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="Ready for Java Android execution"
+            android:text="$statusText"
             android:textColor="#9BB2D1"
             android:textSize="14sp" />
 
@@ -594,6 +826,7 @@ object ProjectScaffolder {
 
     </LinearLayout>
     """.trimIndent()
+  }
 
   private fun generateStringsXml(appName: String): String =
     """
@@ -659,51 +892,100 @@ object ProjectScaffolder {
     """.trimIndent()
 
   private fun generateAppBuildGradle(
-    packageName: String,
-    versionCode: Int,
-    versionName: String,
-    minSdk: Int,
-    targetSdk: Int,
-  ): String =
-    """
+    config: ProjectCreationConfig,
+    useKotlin: Boolean,
+  ): String {
+    val kotlinPluginLine = if (useKotlin) "\n        id 'org.jetbrains.kotlin.android'" else ""
+    val kotlinOptionsBlock =
+      if (useKotlin) {
+        """
+        kotlinOptions {
+            jvmTarget = '${config.javaVersion}'
+        }
+        """.trimIndent()
+      } else {
+        ""
+      }
+    val javaEnum =
+      when (config.javaVersion) {
+        "21" -> "JavaVersion.VERSION_21"
+        "11" -> "JavaVersion.VERSION_11"
+        else -> "JavaVersion.VERSION_17"
+      }
+
+    val dependenciesList = buildList {
+      if (useKotlin) {
+        if (config.compileSdk >= 34) {
+          add("implementation 'androidx.core:core-ktx:1.13.1'")
+        } else {
+          add("implementation 'org.jetbrains.kotlin:kotlin-stdlib:${config.kotlinVersion}'")
+        }
+      } else {
+        add("implementation 'androidx.annotation:annotation:1.8.2'")
+      }
+      if (config.template == ProjectTemplate.MATERIAL_DESIGN) {
+        add("implementation 'androidx.appcompat:appcompat:1.7.0'")
+        add("implementation 'com.google.android.material:material:1.12.0'")
+      }
+      if (config.template == ProjectTemplate.API_CLIENT) {
+        add("implementation 'com.squareup.okhttp3:okhttp:4.12.0'")
+      }
+    }
+    val dependenciesBlock = dependenciesList.joinToString("\n") { "        $it" }
+
+    return """
     plugins {
-        id 'com.android.application'
+        id 'com.android.application'$kotlinPluginLine
     }
 
     android {
-        namespace '$packageName'
-        compileSdk $targetSdk
+        namespace '${config.packageName}'
+        compileSdk ${config.compileSdk}
 
         defaultConfig {
-            applicationId "$packageName"
-            minSdk $minSdk
-            targetSdk $targetSdk
-            versionCode $versionCode
-            versionName "$versionName"
+            applicationId "${config.applicationId.ifBlank { config.packageName }}"
+            minSdk ${config.minSdk}
+            targetSdk ${config.targetSdk}
+            versionCode ${config.versionCode}
+            versionName "${config.versionName}"
         }
 
         buildTypes {
             release {
                 minifyEnabled false
+                proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             }
         }
 
         compileOptions {
-            sourceCompatibility JavaVersion.VERSION_17
-            targetCompatibility JavaVersion.VERSION_17
+            sourceCompatibility $javaEnum
+            targetCompatibility $javaEnum
         }
+    ${if (kotlinOptionsBlock.isNotBlank()) kotlinOptionsBlock.prependIndent("    ") else ""}
     }
 
     dependencies {
+    $dependenciesBlock
     }
     """.trimIndent()
+  }
 
-  private fun generateRootBuildGradle(): String =
-    """
+  private fun generateRootBuildGradle(
+    config: ProjectCreationConfig,
+    useKotlin: Boolean,
+  ): String {
+    val kotlinPlugin =
+      if (useKotlin) {
+        "\n        id 'org.jetbrains.kotlin.android' version '${config.kotlinVersion}' apply false"
+      } else {
+        ""
+      }
+    return """
     plugins {
-        id 'com.android.application' version '8.7.2' apply false
+        id 'com.android.application' version '${config.agpVersion}' apply false$kotlinPlugin
     }
     """.trimIndent()
+  }
 
   private fun generateSettingsGradle(appName: String): String =
     """
@@ -732,11 +1014,11 @@ object ProjectScaffolder {
     android.nonTransitiveRClass=true
     """.trimIndent()
 
-  private fun generateGradleWrapperProperties(): String =
+  private fun generateGradleWrapperProperties(gradleVersion: String): String =
     """
     distributionBase=GRADLE_USER_HOME
     distributionPath=wrapper/dists
-    distributionUrl=https\://services.gradle.org/distributions/gradle-8.9-bin.zip
+    distributionUrl=https\://services.gradle.org/distributions/gradle-$gradleVersion-bin.zip
     zipStoreBase=GRADLE_USER_HOME
     zipStorePath=wrapper/dists
     """.trimIndent()

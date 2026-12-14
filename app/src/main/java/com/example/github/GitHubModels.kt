@@ -8,6 +8,41 @@ enum class StageState {
   SKIPPED,
 }
 
+enum class ErrorCategory(val label: String) {
+  GRADLE("Gradle"),
+  KOTLIN("Kotlin"),
+  JAVA("Java"),
+  XML("Resource / XML"),
+  DEPENDENCY("Dependency"),
+  SDK("Android SDK"),
+  GITHUB_ACTIONS("GitHub Actions"),
+  APK_PACKAGING("APK Packaging"),
+  SIGNING("Signing"),
+  NETWORK("Network"),
+  OTHER("Build Error"),
+}
+
+data class ParsedBuildError(
+  val id: String,
+  val category: ErrorCategory,
+  val title: String,
+  val message: String,
+  val filePath: String? = null,
+  val lineNumber: Int? = null,
+  val stageName: String = "",
+  val timestamp: String = "",
+  val fullDetail: String = "",
+)
+
+data class GitHubRepoSummary(
+  val fullName: String,
+  val owner: String,
+  val name: String,
+  val defaultBranch: String,
+  val isPrivate: Boolean,
+  val htmlUrl: String,
+)
+
 data class BuildMonitorStages(
   val uploadStatus: StageState = StageState.IDLE,
   val workflowStatus: StageState = StageState.IDLE,
@@ -20,7 +55,24 @@ data class BuildMonitorStages(
   val rawWorkflowStatus: String = "idle",
   val rawConclusion: String = "",
   val activeStepName: String = "",
-)
+  val sdkInstallState: StageState = StageState.IDLE,
+) {
+  val completedStagesCount: Int
+    get() =
+      listOf(
+        uploadStatus,
+        workflowStatus,
+        dependencyInstallation,
+        javaCompilation,
+        resourceProcessing,
+        apkGeneration,
+        artifactUpload,
+        buildCompletion,
+      ).count { it == StageState.COMPLETED }
+
+  val progressFraction: Float
+    get() = (completedStagesCount / 8f).coerceIn(0f, 1f)
+}
 
 data class GitHubArtifactInfo(
   val artifactId: Long,
@@ -43,6 +95,8 @@ data class GitHubRunSnapshot(
   val conclusion: String,
   val htmlUrl: String,
   val steps: List<GitHubWorkflowStep>,
+  val createdAtIso: String = "",
+  val updatedAtIso: String = "",
 )
 
 data class BuildResultSummary(
@@ -56,4 +110,12 @@ data class BuildResultSummary(
   val localApkFilePath: String?,
   val webRunUrl: String,
   val buildLogs: String,
+  val buildType: String = "debug",
+  val buildVariant: String = "debug",
+  val githubRepoFullName: String = "",
+  val workflowName: String = "android-build.yml",
+  val startedAtMs: Long = 0L,
+  val completedAtMs: Long = 0L,
+  val durationMs: Long = 0L,
+  val parsedErrors: List<ParsedBuildError> = emptyList(),
 )

@@ -1,14 +1,29 @@
 package com.example.viewmodel
 
+import com.example.ai.AiAutoDiscoveryResult
 import com.example.ai.AiCodingAction
 import com.example.ai.AiCodingResult
+import com.example.ai.DiscoveredAiModel
 import com.example.ai.DiscoveredGeminiModel
 import com.example.ai.ProposedFileChange
 import com.example.ai.QuotaUsageSnapshot
-import com.example.project.AndroidProject
-import com.example.project.CodeDiagnostic
+import com.example.ai.VoiceOption
 import com.example.github.BuildMonitorStages
 import com.example.github.BuildResultSummary
+import com.example.github.GitHubRepoSummary
+import com.example.project.AndroidProject
+import com.example.project.AndroidSdkPlatform
+import com.example.project.ApkArchiveDetails
+import com.example.project.CodeDiagnostic
+import com.example.project.GradleDependencyEntry
+import com.example.project.ManifestPermissionEntry
+import com.example.project.ProjectDiagnosticItem
+import com.example.project.ProjectFile
+import com.example.project.ProjectHealthReport
+import com.example.project.ProjectSearchHit
+import com.example.project.ProjectSymbol
+import com.example.project.SdkCatalogRepository
+import com.example.security.AiProviderKind
 import com.example.security.ConfigDiscoveryResult
 
 data class EditorTabState(
@@ -32,6 +47,9 @@ data class ChangeConfigDraft(
   val isValidatingRepo: Boolean = false,
   val isValidatingWorkflow: Boolean = false,
   val isSaving: Boolean = false,
+  val isFetchingRepos: Boolean = false,
+  val isCreatingRepo: Boolean = false,
+  val availableRepos: List<GitHubRepoSummary> = emptyList(),
   val connectionValid: Boolean = false,
   val connectionMessage: String? = null,
   val repoValid: Boolean = false,
@@ -48,6 +66,13 @@ data class GeminiSetupState(
   val isError: Boolean = false,
   val discoveredModels: List<DiscoveredGeminiModel> = emptyList(),
   val quotaSnapshot: QuotaUsageSnapshot = QuotaUsageSnapshot(),
+  // 2.0 Unified Auto-Discovery
+  val activeProvider: AiProviderKind = AiProviderKind.GOOGLE_GEMINI,
+  val autoDiscoveredModels: List<DiscoveredAiModel> = emptyList(),
+  val autoSelectedModel: DiscoveredAiModel? = null,
+  val fallbackModels: List<DiscoveredAiModel> = emptyList(),
+  val noFreeModelReason: String? = null,
+  val lastDiscoveryResult: AiAutoDiscoveryResult? = null,
 )
 
 data class BuildWorkflowState(
@@ -62,13 +87,39 @@ data class BuildWorkflowState(
   val pendingPreBuildPrep: List<ProposedFileChange> = emptyList(),
   val pendingPreBuildExplanation: String = "",
   val isDownloadingArtifactId: Long? = null,
+  val downloadProgress: Float = 0f,
+  val selectedBuildType: String = "debug",
+  val buildStartedAtMs: Long = 0L,
 )
 
 data class AiAssistantState(
   val isRunning: Boolean = false,
+  val isStreamingActive: Boolean = false,
+  val streamingBuffer: String = "",
+  val streamingFilePath: String? = null,
+  val streamingStageLabel: String = "",
   val selectedAction: AiCodingAction = AiCodingAction.GENERATE_CODE,
   val lastResult: AiCodingResult? = null,
   val errorMessage: String? = null,
+  val canUndoLastAiApply: Boolean = false,
+)
+
+data class ProjectInsightsState(
+  val diagnostics: List<ProjectDiagnosticItem> = emptyList(),
+  val healthReport: ProjectHealthReport? = null,
+  val dependencies: List<GradleDependencyEntry> = emptyList(),
+  val permissions: List<ManifestPermissionEntry> = emptyList(),
+  val symbols: List<ProjectSymbol> = emptyList(),
+  val projectSearchHits: List<ProjectSearchHit> = emptyList(),
+  val projectSearchQuery: String = "",
+  val recentFilePaths: List<String> = emptyList(),
+  val inspectedApk: ApkArchiveDetails? = null,
+)
+
+data class SdkCatalogState(
+  val platforms: List<AndroidSdkPlatform> = SdkCatalogRepository.baselineSdkCatalog(),
+  val isRefreshing: Boolean = false,
+  val lastUpdatedNotice: String = "Offline SDK baseline loaded (API 21–36)",
 )
 
 data class IdeUiState(
@@ -87,6 +138,12 @@ data class IdeUiState(
   val geminiState: GeminiSetupState = GeminiSetupState(),
   val buildState: BuildWorkflowState = BuildWorkflowState(),
   val aiState: AiAssistantState = AiAssistantState(),
+  val insightsState: ProjectInsightsState = ProjectInsightsState(),
+  val sdkCatalogState: SdkCatalogState = SdkCatalogState(),
+  val voiceAvailableVoices: List<VoiceOption> = emptyList(),
+  val isVoiceSpeaking: Boolean = false,
+  val lastPreAiFilesSnapshot: List<ProjectFile>? = null,
+  val pendingNotificationRoute: String? = null,
   val snackbarMessage: String? = null,
 ) {
   val activeTab: EditorTabState?
