@@ -11,7 +11,7 @@
         android:id="@+id/tvTitle"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="HelloNebula"
+        android:text="NebulaJavaApp"
         android:textColor="#00FF9D"
         android:textSize="26sp"
         android:textStyle="bold" />
