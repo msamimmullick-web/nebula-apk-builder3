@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -41,6 +42,11 @@ enum class SyntaxThemePreset(val label: String) {
 data class IdePreferences(
   val generalCodingModelId: String = "",
   val buildCodingModelId: String = "",
+  val lastWorkingGeminiModelId: String = "",
+  val manualModelOverrideId: String = "", // Blank = Automatic
+  val cachedGeminiModelsJson: String = "",
+  val cachedGeminiModelsTimestampMs: Long = 0L,
+  val cachedGeminiKeyHash: String = "",
   val editorFontSizeSp: Int = 13,
   val autoIndentEnabled: Boolean = true,
   val showLineNumbers: Boolean = true,
@@ -91,6 +97,11 @@ class IdePreferencesRepository(private val context: Context) {
       IdePreferences(
         generalCodingModelId = prefs[KEY_GENERAL_MODEL_ID] ?: "",
         buildCodingModelId = prefs[KEY_BUILD_MODEL_ID] ?: "",
+        lastWorkingGeminiModelId = prefs[KEY_LAST_WORKING_GEMINI_MODEL] ?: "",
+        manualModelOverrideId = prefs[KEY_MANUAL_MODEL_OVERRIDE] ?: "",
+        cachedGeminiModelsJson = prefs[KEY_CACHED_GEMINI_MODELS_JSON] ?: "",
+        cachedGeminiModelsTimestampMs = prefs[KEY_CACHED_GEMINI_MODELS_TS] ?: 0L,
+        cachedGeminiKeyHash = prefs[KEY_CACHED_GEMINI_KEY_HASH] ?: "",
         editorFontSizeSp = prefs[KEY_EDITOR_FONT_SIZE] ?: 13,
         autoIndentEnabled = prefs[KEY_AUTO_INDENT] ?: true,
         showLineNumbers = prefs[KEY_LINE_NUMBERS] ?: true,
@@ -127,6 +138,30 @@ class IdePreferencesRepository(private val context: Context) {
 
   suspend fun setBuildCodingModel(modelId: String) {
     context.ideDataStore.edit { it[KEY_BUILD_MODEL_ID] = modelId }
+  }
+
+  suspend fun setLastWorkingGeminiModel(modelId: String) {
+    context.ideDataStore.edit { it[KEY_LAST_WORKING_GEMINI_MODEL] = modelId }
+  }
+
+  suspend fun setManualModelOverride(modelId: String) {
+    context.ideDataStore.edit { it[KEY_MANUAL_MODEL_OVERRIDE] = modelId }
+  }
+
+  suspend fun saveGeminiModelCache(keyHash: String, modelsJson: String, timestampMs: Long) {
+    context.ideDataStore.edit {
+      it[KEY_CACHED_GEMINI_KEY_HASH] = keyHash
+      it[KEY_CACHED_GEMINI_MODELS_JSON] = modelsJson
+      it[KEY_CACHED_GEMINI_MODELS_TS] = timestampMs
+    }
+  }
+
+  suspend fun clearGeminiModelCache() {
+    context.ideDataStore.edit {
+      it.remove(KEY_CACHED_GEMINI_KEY_HASH)
+      it.remove(KEY_CACHED_GEMINI_MODELS_JSON)
+      it.remove(KEY_CACHED_GEMINI_MODELS_TS)
+    }
   }
 
   suspend fun setActiveProjectId(projectId: String) {
@@ -215,8 +250,15 @@ class IdePreferencesRepository(private val context: Context) {
   }
 
   companion object {
+    const val GEMINI_MODEL_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+
     private val KEY_GENERAL_MODEL_ID = stringPreferencesKey("general_coding_model_id")
     private val KEY_BUILD_MODEL_ID = stringPreferencesKey("build_coding_model_id")
+    private val KEY_LAST_WORKING_GEMINI_MODEL = stringPreferencesKey("last_working_gemini_model_id")
+    private val KEY_MANUAL_MODEL_OVERRIDE = stringPreferencesKey("manual_model_override_id")
+    private val KEY_CACHED_GEMINI_MODELS_JSON = stringPreferencesKey("cached_gemini_models_json")
+    private val KEY_CACHED_GEMINI_MODELS_TS = longPreferencesKey("cached_gemini_models_timestamp_ms")
+    private val KEY_CACHED_GEMINI_KEY_HASH = stringPreferencesKey("cached_gemini_key_hash")
     private val KEY_EDITOR_FONT_SIZE = intPreferencesKey("editor_font_size_sp")
     private val KEY_AUTO_INDENT = booleanPreferencesKey("auto_indent")
     private val KEY_LINE_NUMBERS = booleanPreferencesKey("show_line_numbers")

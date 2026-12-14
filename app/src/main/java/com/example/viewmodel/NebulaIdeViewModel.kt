@@ -65,6 +65,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.MessageDigest
 
 class NebulaIdeViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -204,11 +205,11 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         }
       loadedProject?.let { openProjectInEditor(it) }
 
-      // Auto-discover AI models if any API key is saved
+      // Auto-discover AI models (using 24h cache when valid) if any API key is saved
       val savedKeys = vault.getAllAiProviderKeys()
       if (savedKeys.isNotEmpty()) {
         val (provider, key) = savedKeys.entries.first()
-        discoverAiProviderModelsInternal(key, provider)
+        discoverAiProviderModelsInternal(key, provider, bypassCache = false)
       }
 
       // Refresh Android SDK catalog quietly in background
@@ -1242,7 +1243,9 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             vault.saveAiProviderKey(discovery.provider, clean)
             prefsRepo.dismissFirstLaunchGeminiPrompt()
           }
-          applyAutoDiscoveryResult(discovery)
+          geminiClient.clearSessionUnavailableModels()
+          cacheGeminiDiscoveryIfNeeded(clean, discovery)
+          applyAutoDiscoveryResult(discovery, loadedFromCache = false)
         }
         .onFailure { err ->
           _uiState.update {
@@ -1264,7 +1267,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     connectAiApiKeyWithAutoDiscovery(apiKeyInput, AiProviderKind.GOOGLE_GEMINI, saveAfterTest)
   }
 
-  fun refreshGeminiModels() {
+  fun refreshGeminiModels(forceRefresh: Boolean = true) {
     viewModelScope.launch {
       val activeProvider = _uiState.value.geminiState.activeProvider
       val key =
@@ -1278,21 +1281,110 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           it.copy(
             geminiState =
               it.geminiState.copy(
-                connectionMessage = "Enter an API key first to auto-discover models.",
+                connectionMessage = "Enter an API key first to discover models.",
                 isError = true,
               ),
           )
         }
         return@launch
       }
-      discoverAiProviderModelsInternal(key, _uiState.value.geminiState.activeProvider)
+      if (forceRefresh) {
+        geminiClient.clearSessionUnavailableModels()
+        prefsRepo.clearGeminiModelCache()
+      }
+      discoverAiProviderModelsInternal(key, _uiState.value.geminiState.activeProvider, bypassCache = forceRefresh)
+    }
+  }
+
+  fun selectModelOverride(modelId: String) {
+    viewModelScope.launch {
+      prefsRepo.setManualModelOverride(modelId)
+      val stateSnapshot = _uiState.value.geminiState
+      val allModels = stateSnapshot.autoDiscoveredModels
+      val chosen =
+        if (modelId.isBlank()) {
+          val lastWorking = preferences.value.lastWorkingGeminiModelId
+          allModels.firstOrNull {
+            it.id == lastWorking && !geminiClient.isModelUnavailableForSession(it.id)
+          } ?: allModels.firstOrNull { !geminiClient.isModelUnavailableForSession(it.id) }
+            ?: allModels.firstOrNull()
+        } else {
+          allModels.firstOrNull { it.id == modelId } ?: stateSnapshot.autoSelectedModel
+        }
+      chosen?.let { prefsRepo.setGeneralCodingModel(it.id) }
+      _uiState.update { s ->
+        s.copy(
+          geminiState =
+            s.geminiState.copy(
+              manualModelOverrideId = modelId,
+              autoSelectedModel = chosen,
+              fallbackModels = allModels.filter { it.id != chosen?.id },
+              activeStatusLine = chosen?.let { "Using ${it.id}" } ?: "",
+              unavailableModelIds = geminiClient.getSessionUnavailableModels(),
+            ),
+        )
+      }
+      showMessage(
+        if (modelId.isBlank()) "Model selection set to Automatic"
+        else "Model override set to $modelId",
+      )
     }
   }
 
   private suspend fun discoverAiProviderModelsInternal(
     apiKey: String,
     provider: AiProviderKind,
+    bypassCache: Boolean = false,
   ) {
+    val prefs = prefsRepo.preferencesFlow.first()
+    val keyHash = sha256Short(apiKey)
+    val now = System.currentTimeMillis()
+    val cacheAge = now - prefs.cachedGeminiModelsTimestampMs
+
+    if (!bypassCache &&
+      provider == AiProviderKind.GOOGLE_GEMINI &&
+      prefs.cachedGeminiKeyHash == keyHash &&
+      cacheAge in 0 until IdePreferencesRepository.GEMINI_MODEL_CACHE_TTL_MS &&
+      prefs.cachedGeminiModelsJson.isNotBlank()
+    ) {
+      val cachedGemini = DiscoveredGeminiModel.listFromJson(prefs.cachedGeminiModelsJson)
+      if (cachedGemini.isNotEmpty()) {
+        val rankedCached = GeminiApiClient.filterAndRankTextChatModels(cachedGemini)
+        val mapped =
+          rankedCached.map { m ->
+            val stability = if (m.isPreview) "Preview" else "Stable"
+            DiscoveredAiModel(
+              id = m.id,
+              displayName = m.displayName,
+              provider = AiProviderKind.GOOGLE_GEMINI,
+              supportsCodeGeneration = m.supportsContentGeneration,
+              tierStatus = m.tierStatus,
+              isFreeAccessible = m.tierStatus != ModelTierStatus.PAID_OR_RESTRICTED,
+              contextLength = m.inputTokenLimit,
+              pricingNote = "$stability • ${m.tierStatus.label}",
+              isPreview = m.isPreview,
+              parsedVersion = m.parsedVersion,
+            )
+          }
+        val selected = mapped.firstOrNull()
+        val discovery =
+          com.example.ai.AiAutoDiscoveryResult(
+            provider = AiProviderKind.GOOGLE_GEMINI,
+            validKey = true,
+            models = mapped,
+            selectedModel = selected,
+            fallbackModels = mapped.drop(1),
+            statusMessage =
+              selected?.let { "Loaded ${mapped.size} cached model(s). Using ${it.id}." }
+                ?: "No text or chat models available in cache.",
+            noFreeModelAvailable = selected == null,
+            rawGeminiModels = rankedCached,
+          )
+        applyAutoDiscoveryResult(discovery, loadedFromCache = true, cacheTs = prefs.cachedGeminiModelsTimestampMs)
+        return
+      }
+    }
+
     _uiState.update {
       it.copy(geminiState = it.geminiState.copy(isRefreshingModels = true, isError = false))
     }
@@ -1303,7 +1395,10 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         customOpenAiBaseUrl = preferences.value.customOpenAiBaseUrl,
       )
     autoRes
-      .onSuccess { discovery -> applyAutoDiscoveryResult(discovery) }
+      .onSuccess { discovery ->
+        cacheGeminiDiscoveryIfNeeded(apiKey, discovery)
+        applyAutoDiscoveryResult(discovery, loadedFromCache = false)
+      }
       .onFailure { err ->
         _uiState.update {
           it.copy(
@@ -1318,36 +1413,77 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       }
   }
 
-  private suspend fun applyAutoDiscoveryResult(discovery: com.example.ai.AiAutoDiscoveryResult) {
-    // Also populate legacy DiscoveredGeminiModel list when Google Gemini is active
+  private suspend fun cacheGeminiDiscoveryIfNeeded(
+    apiKey: String,
+    discovery: com.example.ai.AiAutoDiscoveryResult,
+  ) {
+    if (discovery.provider == AiProviderKind.GOOGLE_GEMINI && discovery.rawGeminiModels.isNotEmpty()) {
+      val json = DiscoveredGeminiModel.listToJson(discovery.rawGeminiModels)
+      prefsRepo.saveGeminiModelCache(sha256Short(apiKey), json, System.currentTimeMillis())
+    }
+  }
+
+  private fun sha256Short(value: String): String {
+    return runCatching {
+      val digest = MessageDigest.getInstance("SHA-256").digest(value.trim().toByteArray())
+      digest.take(12).joinToString("") { "%02x".format(it) }
+    }.getOrDefault("")
+  }
+
+  private suspend fun applyAutoDiscoveryResult(
+    discovery: com.example.ai.AiAutoDiscoveryResult,
+    loadedFromCache: Boolean = false,
+    cacheTs: Long = System.currentTimeMillis(),
+  ) {
+    val prefs = prefsRepo.preferencesFlow.first()
     val geminiModels =
       if (discovery.provider == AiProviderKind.GOOGLE_GEMINI) {
-        discovery.models.map { m ->
-          DiscoveredGeminiModel(
-            id = m.id,
-            fullName = "models/${m.id}",
-            displayName = m.displayName,
-            description = m.pricingNote,
-            version = "",
-            supportedGenerationMethods = if (m.supportsCodeGeneration) listOf("generateContent") else emptyList(),
-            inputTokenLimit = m.contextLength,
-            outputTokenLimit = 8192,
-            supportsContentGeneration = m.supportsCodeGeneration,
-            isGeminiFamily = true,
-            tierStatus = m.tierStatus,
-          )
+        discovery.rawGeminiModels.ifEmpty {
+          discovery.models.map { m ->
+            DiscoveredGeminiModel(
+              id = m.id,
+              fullName = "models/${m.id}",
+              displayName = m.displayName,
+              description = m.pricingNote,
+              version = "",
+              supportedGenerationMethods = if (m.supportsCodeGeneration) listOf("generateContent") else emptyList(),
+              inputTokenLimit = m.contextLength,
+              outputTokenLimit = 8192,
+              supportsContentGeneration = m.supportsCodeGeneration,
+              isGeminiFamily = true,
+              tierStatus = m.tierStatus,
+              isPreview = m.isPreview,
+              parsedVersion = m.parsedVersion,
+              isUnavailableThisSession = geminiClient.isModelUnavailableForSession(m.id),
+            )
+          }
         }
       } else {
         emptyList()
       }
 
-    // Automatically select best accessible free coding model
-    discovery.selectedModel?.let { chosen ->
+    // Honor manual override first; else last working model; else top-ranked available model.
+    val effectiveSelected =
+      discovery.models.firstOrNull {
+        prefs.manualModelOverrideId.isNotBlank() &&
+          it.id == prefs.manualModelOverrideId &&
+          !geminiClient.isModelUnavailableForSession(it.id)
+      } ?: discovery.models.firstOrNull {
+        prefs.lastWorkingGeminiModelId.isNotBlank() &&
+          it.id == prefs.lastWorkingGeminiModelId &&
+          !geminiClient.isModelUnavailableForSession(it.id)
+      } ?: discovery.models.firstOrNull { !geminiClient.isModelUnavailableForSession(it.id) }
+        ?: discovery.selectedModel
+
+    effectiveSelected?.let { chosen ->
       prefsRepo.setGeneralCodingModel(chosen.id)
       if (chosen.provider == AiProviderKind.GOOGLE_GEMINI) {
         prefsRepo.setBuildCodingModel(chosen.id)
       }
     }
+
+    val remainingFallback = discovery.models.filter { it.id != effectiveSelected?.id }
+    val statusLine = effectiveSelected?.let { "Using ${it.id}" } ?: ""
 
     _uiState.update {
       it.copy(
@@ -1358,13 +1494,18 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             isRefreshingModels = false,
             activeProvider = discovery.provider,
             autoDiscoveredModels = discovery.models,
-            autoSelectedModel = discovery.selectedModel,
-            fallbackModels = discovery.fallbackModels,
+            autoSelectedModel = effectiveSelected,
+            fallbackModels = remainingFallback,
             noFreeModelReason = if (discovery.noFreeModelAvailable) discovery.statusMessage else null,
             lastDiscoveryResult = discovery,
             discoveredModels = geminiModels.ifEmpty { it.geminiState.discoveredModels },
             connectionMessage = discovery.statusMessage,
             isError = discovery.noFreeModelAvailable,
+            activeStatusLine = statusLine,
+            manualModelOverrideId = prefs.manualModelOverrideId,
+            unavailableModelIds = geminiClient.getSessionUnavailableModels(),
+            isUsingCachedModels = loadedFromCache,
+            lastCacheUpdatedMs = cacheTs,
           ),
       )
     }
@@ -1490,25 +1631,14 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           return@launch
         }
 
-        // Ensure models are discovered automatically if user hadn't refreshed yet
+        // Ensure models are discovered (cache-aware) if user hadn't refreshed yet
         if (_uiState.value.geminiState.autoSelectedModel == null &&
-          preferences.value.generalCodingModelId.isBlank()
+          _uiState.value.geminiState.autoDiscoveredModels.isEmpty()
         ) {
-          discoverAiProviderModelsInternal(apiKey, provider)
+          discoverAiProviderModelsInternal(apiKey, provider, bypassCache = false)
         }
 
-        val stateSnapshot = _uiState.value.geminiState
-        val candidates =
-          buildList {
-            stateSnapshot.autoSelectedModel?.id?.let { add(it) }
-            preferences.value.generalCodingModelId.takeIf { it.isNotBlank() }?.let { add(it) }
-            stateSnapshot.fallbackModels.forEach { add(it.id) }
-            if (isEmpty()) {
-              stateSnapshot.autoDiscoveredModels
-                .filter { it.isFreeAccessible && it.supportsCodeGeneration }
-                .forEach { add(it.id) }
-            }
-          }.distinct()
+        val candidates = resolveCandidateModelOrder()
 
         if (candidates.isEmpty()) {
           _uiState.update {
@@ -1516,8 +1646,8 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               aiState =
                 it.aiState.copy(
                   errorMessage =
-                    stateSnapshot.noFreeModelReason
-                      ?: "No verified free coding model is available for this provider key.",
+                    it.geminiState.noFreeModelReason
+                      ?: "No available text or chat models left in this session. Tap Refresh models or check your API key.",
                 ),
             )
           }
@@ -1534,7 +1664,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                 isStreamingActive = true,
                 streamingBuffer = "",
                 streamingFilePath = null,
-                streamingStageLabel = "Analyzing project & generating code...",
+                streamingStageLabel = "Using ${candidates.first()}...",
                 errorMessage = null,
               ),
           )
@@ -1552,6 +1682,18 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             userInstruction = instruction,
             project = _uiState.value.activeProject ?: project,
             activeFilePath = _uiState.value.activeTabPath,
+            onModelAttempting = { activeModel ->
+              _uiState.update { s ->
+                s.copy(
+                  aiState = s.aiState.copy(streamingStageLabel = "Using $activeModel..."),
+                  geminiState =
+                    s.geminiState.copy(
+                      activeStatusLine = "Using $activeModel",
+                      unavailableModelIds = geminiClient.getSessionUnavailableModels(),
+                    ),
+                )
+              }
+            },
             onStreamChunk = { partial, detectedFile ->
               _uiState.update { s ->
                 s.copy(
@@ -1561,7 +1703,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                       streamingFilePath = detectedFile ?: s.aiState.streamingFilePath,
                       streamingStageLabel =
                         if (detectedFile != null) "Writing $detectedFile..."
-                        else "Streaming response...",
+                        else s.aiState.streamingStageLabel,
                     ),
                 )
               }
@@ -1570,8 +1712,13 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
 
         res
           .onSuccess { aiRes ->
+            prefsRepo.setLastWorkingGeminiModel(aiRes.modelUsed)
+            prefsRepo.setGeneralCodingModel(aiRes.modelUsed)
             _uiState.update { state ->
               val q = state.geminiState.quotaSnapshot
+              val activeAiModel =
+                state.geminiState.autoDiscoveredModels.firstOrNull { it.id == aiRes.modelUsed }
+                  ?: state.geminiState.autoSelectedModel
               state.copy(
                 aiState =
                   state.aiState.copy(
@@ -1582,6 +1729,9 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                   ),
                 geminiState =
                   state.geminiState.copy(
+                    autoSelectedModel = activeAiModel,
+                    activeStatusLine = "Using ${aiRes.modelUsed}",
+                    unavailableModelIds = geminiClient.getSessionUnavailableModels(),
                     quotaSnapshot =
                       q.copy(
                         totalRequests = q.totalRequests + 1,
@@ -1615,11 +1765,34 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                     streamingStageLabel = "",
                     errorMessage = err.message,
                   ),
+                geminiState =
+                  state.geminiState.copy(
+                    unavailableModelIds = geminiClient.getSessionUnavailableModels(),
+                  ),
               )
             }
             speakIfVoiceEnabled("Code generation failed: ${err.message}")
           }
       }
+  }
+
+  private fun resolveCandidateModelOrder(): List<String> {
+    val stateSnapshot = _uiState.value.geminiState
+    val prefs = preferences.value
+    return buildList {
+      val overrideId = prefs.manualModelOverrideId.ifBlank { stateSnapshot.manualModelOverrideId }
+      if (overrideId.isNotBlank()) add(overrideId)
+      if (prefs.lastWorkingGeminiModelId.isNotBlank()) add(prefs.lastWorkingGeminiModelId)
+      stateSnapshot.autoSelectedModel?.id?.let { add(it) }
+      if (prefs.generalCodingModelId.isNotBlank()) add(prefs.generalCodingModelId)
+      stateSnapshot.fallbackModels.forEach { add(it.id) }
+      stateSnapshot.autoDiscoveredModels
+        .filter { it.supportsCodeGeneration }
+        .forEach { add(it.id) }
+    }
+      .map { it.removePrefix("models/").trim() }
+      .filter { it.isNotBlank() && !geminiClient.isModelUnavailableForSession(it) }
+      .distinct()
   }
 
   fun cancelAiStreaming() {
@@ -1778,6 +1951,8 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         // 1. Validate project structure & static diagnostics (works offline without AI!)
         val validationErrors = ProjectScaffolder.validateProject(project)
         if (validationErrors.isNotEmpty()) {
+          val rawText = validationErrors.joinToString("\n")
+          val parsed = BuildLogParser.parseBuildLogs(rawText, fallbackErrorMessage = rawText)
           _uiState.update {
             it.copy(
               buildState =
@@ -1785,7 +1960,25 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                   isBuilding = false,
                   selectedBuildType = buildType,
                   statusBanner = "Project Validation Failed",
-                  errorMessage = validationErrors.joinToString("\n"),
+                  errorMessage = rawText,
+                  latestResult =
+                    BuildResultSummary(
+                      historyId = 0L,
+                      runId = 0L,
+                      projectName = project.name,
+                      packageName = project.packageName,
+                      versionName = project.versionName,
+                      succeeded = false,
+                      artifact = null,
+                      localApkFilePath = null,
+                      webRunUrl = "",
+                      buildLogs = rawText,
+                      buildType = buildType,
+                      buildVariant = buildType,
+                      startedAtMs = startedAtMs,
+                      completedAtMs = System.currentTimeMillis(),
+                      parsedErrors = parsed,
+                    ),
                 ),
             )
           }
@@ -1795,6 +1988,8 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         // 2. Load encrypted GitHub Configuration (Required for GitHub-only build system)
         val ghConfig = vault.getGitHubConfig()
         if (ghConfig == null || !ghConfig.isComplete) {
+          val msg =
+            "Go to Settings -> GitHub Configuration -> CHANGE CONFIGURATION to connect your repository and workflow."
           _uiState.update {
             it.copy(
               buildState =
@@ -1802,8 +1997,25 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                   isBuilding = false,
                   selectedBuildType = buildType,
                   statusBanner = "GitHub Configuration Required",
-                  errorMessage =
-                    "Go to Settings -> GitHub Configuration -> CHANGE CONFIGURATION to connect your repository and workflow.",
+                  errorMessage = msg,
+                  latestResult =
+                    BuildResultSummary(
+                      historyId = 0L,
+                      runId = 0L,
+                      projectName = project.name,
+                      packageName = project.packageName,
+                      versionName = project.versionName,
+                      succeeded = false,
+                      artifact = null,
+                      localApkFilePath = null,
+                      webRunUrl = "",
+                      buildLogs = msg,
+                      buildType = buildType,
+                      buildVariant = buildType,
+                      startedAtMs = startedAtMs,
+                      completedAtMs = System.currentTimeMillis(),
+                      parsedErrors = BuildLogParser.parseBuildLogs(msg, fallbackErrorMessage = msg),
+                    ),
                 ),
             )
           }
@@ -1813,8 +2025,11 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         // 3. OPTIONAL AI Pre-Build Check (ONLY if user explicitly enabled AI-assisted builds AND key exists)
         if (!skipAiPrepCheck && preferences.value.aiAssistBuildsEnabled) {
           val apiKey = vault.getGeminiApiKey()
+          val orderedCandidates = resolveCandidateModelOrder()
           val buildModel =
-            geminiEngine
+            orderedCandidates.firstOrNull()?.let { cid ->
+              _uiState.value.geminiState.discoveredModels.firstOrNull { it.id == cid }
+            } ?: geminiEngine
               .validateBuildModelEligibility(
                 preferences.value.buildCodingModelId,
                 _uiState.value.geminiState.discoveredModels,
@@ -1831,10 +2046,28 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                     statusBanner = "Optional AI pre-check (${buildModel.id})...",
                     stages = BuildMonitorStages(uploadStatus = StageState.IDLE),
                   ),
+                geminiState = it.geminiState.copy(activeStatusLine = "Using ${buildModel.id}"),
               )
             }
             val prep =
-              geminiEngine.prepareAndValidateBuildWithBuildModel(apiKey, buildModel, project).getOrNull()
+              geminiEngine.prepareAndValidateBuildWithBuildModel(
+                apiKey = apiKey,
+                buildModel = buildModel,
+                project = project,
+                fallbackModelIds = orderedCandidates.filter { it != buildModel.id },
+              ).getOrNull()
+            if (prep != null) {
+              prefsRepo.setLastWorkingGeminiModel(prep.modelUsed)
+              _uiState.update { s ->
+                s.copy(
+                  geminiState =
+                    s.geminiState.copy(
+                      activeStatusLine = "Using ${prep.modelUsed}",
+                      unavailableModelIds = geminiClient.getSessionUnavailableModels(),
+                    ),
+                )
+              }
+            }
             if (prep != null && prep.proposedChanges.isNotEmpty()) {
               _uiState.update {
                 it.copy(
@@ -1853,7 +2086,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           }
         }
 
-        // 4. Ensure workflow supports dynamic SDK install + build_type if possible
+        // 4. Ensure workflow supports dynamic SDK install + build_type + failure() annotations if possible
         githubClient.ensureRepoAndWorkflowReady(
           token = ghConfig.personalAccessToken,
           owner = ghConfig.repositoryOwner,
@@ -1892,6 +2125,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             commitMessage = "Nebula IDE 2.0 ($buildType): ${project.name} v${project.versionName}",
           )
         if (commitRes.isFailure) {
+          val msg = commitRes.exceptionOrNull()?.message ?: "Repository upload failed."
           _uiState.update {
             it.copy(
               buildState =
@@ -1899,8 +2133,28 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                   isBuilding = false,
                   selectedBuildType = buildType,
                   statusBanner = "Repository Upload Failed",
-                  errorMessage = commitRes.exceptionOrNull()?.message,
+                  errorMessage = msg,
                   stages = BuildMonitorStages(uploadStatus = StageState.FAILED),
+                  latestResult =
+                    BuildResultSummary(
+                      historyId = 0L,
+                      runId = 0L,
+                      projectName = project.name,
+                      packageName = project.packageName,
+                      versionName = project.versionName,
+                      succeeded = false,
+                      artifact = null,
+                      localApkFilePath = null,
+                      webRunUrl = "",
+                      buildLogs = msg,
+                      buildType = buildType,
+                      buildVariant = buildType,
+                      githubRepoFullName = "${ghConfig.repositoryOwner}/${ghConfig.repositoryName}",
+                      workflowName = ghConfig.workflowIdentifier,
+                      startedAtMs = startedAtMs,
+                      completedAtMs = System.currentTimeMillis(),
+                      parsedErrors = BuildLogParser.parseBuildLogs(msg, fallbackErrorMessage = msg),
+                    ),
                 ),
             )
           }
@@ -1930,6 +2184,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             buildType = buildType,
           )
         if (dispatchRes.isFailure) {
+          val msg = dispatchRes.exceptionOrNull()?.message ?: "Workflow dispatch failed."
           _uiState.update {
             it.copy(
               buildState =
@@ -1937,11 +2192,31 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                   isBuilding = false,
                   selectedBuildType = buildType,
                   statusBanner = "Workflow Dispatch Failed",
-                  errorMessage = dispatchRes.exceptionOrNull()?.message,
+                  errorMessage = msg,
                   stages =
                     BuildMonitorStages(
                       uploadStatus = StageState.COMPLETED,
                       workflowStatus = StageState.FAILED,
+                    ),
+                  latestResult =
+                    BuildResultSummary(
+                      historyId = 0L,
+                      runId = 0L,
+                      projectName = project.name,
+                      packageName = project.packageName,
+                      versionName = project.versionName,
+                      succeeded = false,
+                      artifact = null,
+                      localApkFilePath = null,
+                      webRunUrl = "",
+                      buildLogs = msg,
+                      buildType = buildType,
+                      buildVariant = buildType,
+                      githubRepoFullName = "${ghConfig.repositoryOwner}/${ghConfig.repositoryName}",
+                      workflowName = ghConfig.workflowIdentifier,
+                      startedAtMs = startedAtMs,
+                      completedAtMs = System.currentTimeMillis(),
+                      parsedErrors = BuildLogParser.parseBuildLogs(msg, fallbackErrorMessage = msg),
                     ),
                 ),
             )
@@ -1973,14 +2248,35 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         if (runId == 0L) {
+          val msg =
+            "GitHub Actions dispatch succeeded, but no active run appeared within 60s. Check your Actions tab."
           _uiState.update {
             it.copy(
               buildState =
                 it.buildState.copy(
                   isBuilding = false,
                   statusBanner = "Workflow Run Not Detected",
-                  errorMessage =
-                    "GitHub Actions dispatch succeeded, but no active run appeared within 60s. Check your Actions tab.",
+                  errorMessage = msg,
+                  latestResult =
+                    BuildResultSummary(
+                      historyId = 0L,
+                      runId = 0L,
+                      projectName = project.name,
+                      packageName = project.packageName,
+                      versionName = project.versionName,
+                      succeeded = false,
+                      artifact = null,
+                      localApkFilePath = null,
+                      webRunUrl = "",
+                      buildLogs = msg,
+                      buildType = buildType,
+                      buildVariant = buildType,
+                      githubRepoFullName = "${ghConfig.repositoryOwner}/${ghConfig.repositoryName}",
+                      workflowName = ghConfig.workflowIdentifier,
+                      startedAtMs = startedAtMs,
+                      completedAtMs = System.currentTimeMillis(),
+                      parsedErrors = BuildLogParser.parseBuildLogs(msg, fallbackErrorMessage = msg),
+                    ),
                 ),
             )
           }
@@ -2011,13 +2307,34 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         if (finalSnapshot == null || finalSnapshot.status != "completed") {
+          val msg = "Run #$runId is still running or timed out during monitoring on GitHub Actions."
           _uiState.update {
             it.copy(
               buildState =
                 it.buildState.copy(
                   isBuilding = false,
                   statusBanner = "Build Monitoring Timed Out",
-                  errorMessage = "Run #$runId is still running on GitHub Actions.",
+                  errorMessage = msg,
+                  latestResult =
+                    BuildResultSummary(
+                      historyId = 0L,
+                      runId = runId,
+                      projectName = project.name,
+                      packageName = project.packageName,
+                      versionName = project.versionName,
+                      succeeded = false,
+                      artifact = null,
+                      localApkFilePath = null,
+                      webRunUrl = finalSnapshot?.htmlUrl.orEmpty(),
+                      buildLogs = msg,
+                      buildType = buildType,
+                      buildVariant = buildType,
+                      githubRepoFullName = "${ghConfig.repositoryOwner}/${ghConfig.repositoryName}",
+                      workflowName = ghConfig.workflowIdentifier,
+                      startedAtMs = startedAtMs,
+                      completedAtMs = System.currentTimeMillis(),
+                      parsedErrors = BuildLogParser.parseBuildLogs(msg, fallbackErrorMessage = msg),
+                    ),
                 ),
             )
           }
@@ -2028,8 +2345,19 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         val completedAtMs = System.currentTimeMillis()
         val durationMs = (completedAtMs - startedAtMs).coerceAtLeast(0L)
         val succeeded = finalSnapshot.conclusion == "success"
-        val logs = githubClient.fetchRunLogs(ghConfig, runId).getOrElse { "" }
-        val parsedErrors = if (!succeeded) BuildLogParser.parseBuildLogs(logs) else emptyList()
+        val logs =
+          githubClient.fetchRunLogs(ghConfig, runId).getOrElse { err ->
+            "Workflow run #$runId concluded with '${finalSnapshot.conclusion}'. Log archive fetch notice: ${err.message.orEmpty()}"
+          }
+        val parsedErrors =
+          if (!succeeded) {
+            BuildLogParser.parseBuildLogs(
+              rawLogs = logs,
+              fallbackErrorMessage = "GitHub Actions build failed (${finalSnapshot.conclusion}).",
+            )
+          } else {
+            emptyList()
+          }
         val artifacts =
           if (succeeded) {
             githubClient.fetchRunArtifacts(ghConfig, runId, finalSnapshot.htmlUrl).getOrDefault(emptyList())
@@ -2120,7 +2448,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                   if (!succeeded) {
                     parsedErrors.firstOrNull()?.let { first ->
                       "${first.category.label}: ${first.message}"
-                    } ?: "GitHub Actions build failed. Inspect Error Center or trigger AI repair."
+                    } ?: "GitHub Actions build failed. Inspect Error Center or Full Build Log."
                   } else {
                     null
                   },
@@ -2195,12 +2523,17 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       val provider = _uiState.value.geminiState.activeProvider
       val key =
         vault.getAiProviderKey(provider) ?: vault.getAllAiProviderKeys().entries.firstOrNull()?.value
-      val modelId =
-        _uiState.value.geminiState.autoSelectedModel?.id
-          ?: preferences.value.buildCodingModelId.ifBlank { preferences.value.generalCodingModelId }
-
-      if (key.isNullOrBlank() || modelId.isBlank()) {
+      if (key.isNullOrBlank()) {
         showMessage("Configure an AI API key in AI Studio to use optional AI Error Repair.")
+        return@launch
+      }
+      if (_uiState.value.geminiState.autoDiscoveredModels.isEmpty()) {
+        discoverAiProviderModelsInternal(key, provider, bypassCache = false)
+      }
+      val candidates = resolveCandidateModelOrder()
+      val primaryModelId = candidates.firstOrNull().orEmpty()
+      if (primaryModelId.isBlank()) {
+        showMessage("No available AI models in this session. Tap Refresh models in AI Studio.")
         return@launch
       }
 
@@ -2211,32 +2544,55 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         geminiEngine.analyzeBuildFailureWithProvider(
           provider = provider,
           apiKey = key,
-          modelId = modelId,
+          modelId = primaryModelId,
           customBaseUrl = preferences.value.customOpenAiBaseUrl,
           project = project,
           buildLogs = logs.ifBlank { "No log archive returned from GitHub Actions." },
+          fallbackModelIds = candidates.drop(1),
+          onModelAttempting = { activeModel ->
+            _uiState.update { s ->
+              s.copy(
+                geminiState =
+                  s.geminiState.copy(
+                    activeStatusLine = "Using $activeModel",
+                    unavailableModelIds = geminiClient.getSessionUnavailableModels(),
+                  ),
+              )
+            }
+          },
         )
       analysisRes
         .onSuccess { res ->
-          _uiState.update {
-            it.copy(
+          prefsRepo.setLastWorkingGeminiModel(res.modelUsed)
+          prefsRepo.setBuildCodingModel(res.modelUsed)
+          _uiState.update { s ->
+            s.copy(
               buildState =
-                it.buildState.copy(
+                s.buildState.copy(
                   isAnalyzingFailure = false,
                   pendingBuildFixes = res.proposedChanges,
                   pendingBuildFixExplanation = res.explanationMarkdown,
+                ),
+              geminiState =
+                s.geminiState.copy(
+                  activeStatusLine = "Using ${res.modelUsed}",
+                  unavailableModelIds = geminiClient.getSessionUnavailableModels(),
                 ),
             )
           }
           speakIfVoiceEnabled("Proposed ${res.proposedChanges.size} build fixes. Review before rebuilding.")
         }
         .onFailure { err ->
-          _uiState.update {
-            it.copy(
+          _uiState.update { s ->
+            s.copy(
               buildState =
-                it.buildState.copy(
+                s.buildState.copy(
                   isAnalyzingFailure = false,
                   errorMessage = err.message,
+                ),
+              geminiState =
+                s.geminiState.copy(
+                  unavailableModelIds = geminiClient.getSessionUnavailableModels(),
                 ),
             )
           }

@@ -66,13 +66,18 @@ data class GeminiSetupState(
   val isError: Boolean = false,
   val discoveredModels: List<DiscoveredGeminiModel> = emptyList(),
   val quotaSnapshot: QuotaUsageSnapshot = QuotaUsageSnapshot(),
-  // 2.0 Unified Auto-Discovery
+  // 2.0 Unified Auto-Discovery & Fallback
   val activeProvider: AiProviderKind = AiProviderKind.GOOGLE_GEMINI,
   val autoDiscoveredModels: List<DiscoveredAiModel> = emptyList(),
   val autoSelectedModel: DiscoveredAiModel? = null,
   val fallbackModels: List<DiscoveredAiModel> = emptyList(),
   val noFreeModelReason: String? = null,
   val lastDiscoveryResult: AiAutoDiscoveryResult? = null,
+  val activeStatusLine: String = "",
+  val manualModelOverrideId: String = "",
+  val unavailableModelIds: Set<String> = emptySet(),
+  val isUsingCachedModels: Boolean = false,
+  val lastCacheUpdatedMs: Long = 0L,
 )
 
 data class BuildWorkflowState(

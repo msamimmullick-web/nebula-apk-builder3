@@ -397,6 +397,38 @@ class NebulaIdeV2Test {
     val restored = BuildLogParser.fromJson(json)
     assertEquals(parsed.size, restored.size)
 
+    // Gradle file/line + ::error annotation + raw fallback + 2-before/2-after code snippet extraction
+    val gradleAndAnnotationLogs =
+      """
+      Build file '/home/runner/work/app/repo/app/build.gradle.kts' line: 4
+      * What went wrong:
+      > Could not compile build file.
+      ::error file=app/src/main/java/com/demo/MainActivity.kt,line=4,col=7::Broken call
+      """.trimIndent()
+    val parsedGradle = BuildLogParser.parseBuildLogs(gradleAndAnnotationLogs)
+    assertTrue(parsedGradle.any { it.category == ErrorCategory.GRADLE && it.filePath == "app/build.gradle.kts" && it.lineNumber == 4 })
+    assertTrue(parsedGradle.any { it.filePath == "app/src/main/java/com/demo/MainActivity.kt" && it.lineNumber == 4 && it.columnNumber == 7 })
+
+    val rawFallback = BuildLogParser.parseBuildLogs("Random unexpected crash without file or line info")
+    assertEquals(1, rawFallback.size)
+    assertTrue(rawFallback.first().message.contains("Random unexpected crash"))
+
+    val projectFiles =
+      listOf(
+        ProjectFile(
+          relativePath = "app/src/main/java/com/demo/MainActivity.kt",
+          content = "line1\nline2\nline3\nline4Broken()\nline5\nline6\nline7",
+        ),
+      )
+    val snippet = BuildLogParser.extractCodeSnippet(projectFiles, "app/src/main/java/com/demo/MainActivity.kt", 4, contextLines = 2)
+    assertEquals(listOf(2, 3, 4, 5, 6), snippet.map { it.lineNumber })
+    assertEquals(4, snippet.single { it.isErrorLine }.lineNumber)
+
+    val workflowYaml = ProjectScaffolder.generateGitHubActionsWorkflowYaml()
+    assertTrue(workflowYaml.contains("if: failure()"))
+    assertTrue(workflowYaml.contains("::error file="))
+    assertFalse(Regex("gemini-[0-9]|models/gemini").containsMatchIn(workflowYaml))
+
     // Code folding & bracket matching helper check
     val code = "class Demo {\n  fun hello() {\n    println(\"hi\")\n  }\n}"
     val folds = CodeEditorHelpers.findFoldableRegions(code)

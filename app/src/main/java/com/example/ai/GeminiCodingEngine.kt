@@ -47,10 +47,10 @@ class GeminiCodingEngine(
         ),
       )
     }
-    if (model.tierStatus == ModelTierStatus.QUOTA_EXHAUSTED) {
+    if (model.tierStatus == ModelTierStatus.QUOTA_EXHAUSTED || geminiClient.isModelUnavailableForSession(model.id)) {
       return Result.failure(
         IllegalStateException(
-          "Build Coding Model '${model.displayName}' currently has exhausted quota. Switch to another eligible Gemini model.",
+          "Build Coding Model '${model.displayName}' is currently unavailable or exhausted in this session.",
         ),
       )
     }
@@ -74,9 +74,9 @@ class GeminiCodingEngine(
     val systemPrompt = buildCodingSystemPrompt(project, action)
     val prompt = buildCodingUserPrompt(action, activeFilePath, userInstruction, project, contextDump)
 
-    return executeAndParse(
+    return executeWithFallback(
       apiKey = apiKey,
-      modelId = modelId,
+      candidateModelIds = listOf(modelId),
       role = GeminiModelRole.GENERAL_CODING,
       systemPrompt = systemPrompt,
       userPrompt = prompt,
@@ -85,8 +85,8 @@ class GeminiCodingEngine(
   }
 
   /**
-   * Multi-provider SSE streaming coding workflow with automatic fallback across discovered
-   * free coding models and pre-present validation pipeline.
+   * Multi-provider SSE streaming coding workflow with automatic fallback across ranked
+   * models when 404, "no longer available", 429, or 403 occurs, and pre-present validation.
    */
   suspend fun runStreamingCodingTask(
     provider: AiProviderKind,
@@ -97,19 +97,27 @@ class GeminiCodingEngine(
     userInstruction: String,
     project: AndroidProject,
     activeFilePath: String?,
+    onModelAttempting: (String) -> Unit = {},
     onStreamChunk: (accumulatedText: String, detectedFile: String?) -> Unit,
   ): Result<AiCodingResult> {
-    if (candidateModelIds.isEmpty()) {
+    val activeCandidates =
+      candidateModelIds
+        .map { it.removePrefix("models/").trim() }
+        .filter { it.isNotBlank() && !geminiClient.isModelUnavailableForSession(it) }
+        .distinct()
+
+    if (activeCandidates.isEmpty()) {
       return Result.failure(
-        IllegalStateException("No coding-capable model is available. Connect an API key in AI Studio."),
+        IllegalStateException("No coding-capable model is available. Connect or refresh your API key in AI Setup."),
       )
     }
     val contextDump = buildProjectContext(project, activeFilePath, maxChars = 26000)
     val systemPrompt = buildCodingSystemPrompt(project, action)
     val userPrompt = buildCodingUserPrompt(action, activeFilePath, userInstruction, project, contextDump)
 
-    var lastFailure: String = "Model request failed."
-    for (modelId in candidateModelIds.distinct()) {
+    var lastFailure = "Model request failed."
+    for (modelId in activeCandidates) {
+      onModelAttempting(modelId)
       val accumulated = StringBuilder()
       val streamRes =
         aiProviderClient.streamGenerate(
@@ -133,7 +141,7 @@ class GeminiCodingEngine(
           val validation = AiCodeValidator.validateProposedChanges(project, parsed.second)
           return Result.success(
             AiCodingResult(
-              modelUsed = modelId,
+              modelUsed = streamRes.modelUsed.ifBlank { modelId },
               roleUsed = GeminiModelRole.GENERAL_CODING,
               explanationMarkdown = parsed.first,
               proposedChanges = parsed.second,
@@ -145,11 +153,18 @@ class GeminiCodingEngine(
         }
         is GeminiGenerationResult.Failure -> {
           lastFailure = streamRes.message
-          // Fallback on rate limits, quota exhaustion, or temporary unavailability
           val shouldTryNext =
-            streamRes.isQuotaExceeded ||
-              streamRes.httpCode in setOf(404, 429, 500, 502, 503)
-          if (!shouldTryNext) break
+            streamRes.isModelUnavailable ||
+              GeminiApiClient.shouldFallbackOnFailure(
+                httpCode = streamRes.httpCode,
+                rawMessageOrBody = streamRes.message,
+                isQuotaExceeded = streamRes.isQuotaExceeded,
+              )
+          if (shouldTryNext) {
+            geminiClient.markModelUnavailableForSession(modelId)
+          } else {
+            break
+          }
         }
       }
     }
@@ -160,6 +175,7 @@ class GeminiCodingEngine(
     apiKey: String,
     buildModel: DiscoveredGeminiModel,
     project: AndroidProject,
+    fallbackModelIds: List<String> = emptyList(),
   ): Result<AiCodingResult> {
     val contextDump = buildProjectContext(project, null, maxChars = 28000)
     val systemPrompt =
@@ -187,9 +203,9 @@ class GeminiCodingEngine(
       $contextDump
       """.trimIndent()
 
-    return executeAndParse(
+    return executeWithFallback(
       apiKey = apiKey,
-      modelId = buildModel.id,
+      candidateModelIds = listOf(buildModel.id) + fallbackModelIds,
       role = GeminiModelRole.BUILD_CODING,
       systemPrompt = systemPrompt,
       userPrompt = prompt,
@@ -202,6 +218,7 @@ class GeminiCodingEngine(
     buildModel: DiscoveredGeminiModel,
     project: AndroidProject,
     buildLogs: String,
+    fallbackModelIds: List<String> = emptyList(),
   ): Result<AiCodingResult> {
     val contextDump = buildProjectContext(project, null, maxChars = 22000)
     val trimmedLogs =
@@ -235,9 +252,9 @@ class GeminiCodingEngine(
       $contextDump
       """.trimIndent()
 
-    return executeAndParse(
+    return executeWithFallback(
       apiKey = apiKey,
-      modelId = buildModel.id,
+      candidateModelIds = listOf(buildModel.id) + fallbackModelIds,
       role = GeminiModelRole.BUILD_CODING,
       systemPrompt = systemPrompt,
       userPrompt = prompt,
@@ -252,7 +269,20 @@ class GeminiCodingEngine(
     customBaseUrl: String,
     project: AndroidProject,
     buildLogs: String,
+    fallbackModelIds: List<String> = emptyList(),
+    onModelAttempting: (String) -> Unit = {},
   ): Result<AiCodingResult> {
+    val candidates =
+      (listOf(modelId) + fallbackModelIds)
+        .map { it.removePrefix("models/").trim() }
+        .filter { it.isNotBlank() && !geminiClient.isModelUnavailableForSession(it) }
+        .distinct()
+    if (candidates.isEmpty()) {
+      return Result.failure(
+        IllegalStateException("No available AI models in this session. Refresh models in AI Setup."),
+      )
+    }
+
     val contextDump = buildProjectContext(project, null, maxChars = 22000)
     val trimmedLogs =
       if (buildLogs.length > 14000) buildLogs.takeLast(14000) else buildLogs
@@ -284,34 +314,54 @@ class GeminiCodingEngine(
       $contextDump
       """.trimIndent()
 
-    val res =
-      aiProviderClient.streamGenerate(
-        provider = provider,
-        apiKey = apiKey,
-        modelId = modelId,
-        systemInstruction = systemPrompt,
-        userPrompt = userPrompt,
-        customOpenAiBaseUrl = customBaseUrl,
-        onChunk = {},
-      )
-    return when (res) {
-      is GeminiGenerationResult.Failure -> Result.failure(IllegalStateException(res.message))
-      is GeminiGenerationResult.Success -> {
-        val parsed = parseAiResponse(res.text, project.files)
-        val validation = AiCodeValidator.validateProposedChanges(project, parsed.second)
-        Result.success(
-          AiCodingResult(
-            modelUsed = modelId,
-            roleUsed = GeminiModelRole.BUILD_CODING,
-            explanationMarkdown = parsed.first,
-            proposedChanges = parsed.second,
-            promptTokens = res.promptTokens,
-            outputTokens = res.outputTokens,
-            validationReport = validation,
-          ),
-        )
+    var lastFailure = "Failed to analyze build logs."
+    for (candidate in candidates) {
+      onModelAttempting(candidate)
+      when (
+        val res =
+          aiProviderClient.streamGenerate(
+            provider = provider,
+            apiKey = apiKey,
+            modelId = candidate,
+            systemInstruction = systemPrompt,
+            userPrompt = userPrompt,
+            customOpenAiBaseUrl = customBaseUrl,
+            onChunk = {},
+          )
+      ) {
+        is GeminiGenerationResult.Success -> {
+          val parsed = parseAiResponse(res.text, project.files)
+          val validation = AiCodeValidator.validateProposedChanges(project, parsed.second)
+          return Result.success(
+            AiCodingResult(
+              modelUsed = res.modelUsed.ifBlank { candidate },
+              roleUsed = GeminiModelRole.BUILD_CODING,
+              explanationMarkdown = parsed.first,
+              proposedChanges = parsed.second,
+              promptTokens = res.promptTokens,
+              outputTokens = res.outputTokens,
+              validationReport = validation,
+            ),
+          )
+        }
+        is GeminiGenerationResult.Failure -> {
+          lastFailure = res.message
+          val shouldTryNext =
+            res.isModelUnavailable ||
+              GeminiApiClient.shouldFallbackOnFailure(
+                httpCode = res.httpCode,
+                rawMessageOrBody = res.message,
+                isQuotaExceeded = res.isQuotaExceeded,
+              )
+          if (shouldTryNext) {
+            geminiClient.markModelUnavailableForSession(candidate)
+          } else {
+            break
+          }
+        }
       }
     }
+    return Result.failure(IllegalStateException(lastFailure))
   }
 
   private fun buildCodingSystemPrompt(project: AndroidProject, action: AiCodingAction): String =
@@ -354,9 +404,9 @@ class GeminiCodingEngine(
     $contextDump
     """.trimIndent()
 
-  private suspend fun executeAndParse(
+  private suspend fun executeWithFallback(
     apiKey: String,
-    modelId: String,
+    candidateModelIds: List<String>,
     role: GeminiModelRole,
     systemPrompt: String,
     userPrompt: String,
@@ -364,9 +414,9 @@ class GeminiCodingEngine(
   ): Result<AiCodingResult> {
     return when (
       val res =
-        geminiClient.generateContent(
+        geminiClient.generateContentWithFallback(
           apiKey = apiKey,
-          modelId = modelId,
+          rankedModelIds = candidateModelIds,
           systemInstruction = systemPrompt,
           userPrompt = userPrompt,
         )
@@ -377,7 +427,7 @@ class GeminiCodingEngine(
         val validation = AiCodeValidator.validateProposedChanges(project, parsed.second)
         Result.success(
           AiCodingResult(
-            modelUsed = modelId,
+            modelUsed = res.modelUsed.ifBlank { candidateModelIds.firstOrNull().orEmpty() },
             roleUsed = role,
             explanationMarkdown = parsed.first,
             proposedChanges = parsed.second,

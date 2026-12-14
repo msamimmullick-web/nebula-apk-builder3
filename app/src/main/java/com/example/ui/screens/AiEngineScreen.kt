@@ -9,12 +9,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,7 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -46,6 +46,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -104,6 +106,7 @@ fun AiEngineScreen(
   onConnectAiKeyAuto: (key: String, providerOverride: AiProviderKind?, save: Boolean) -> Unit,
   onRemoveProviderKey: (AiProviderKind) -> Unit,
   onRefreshModels: () -> Unit,
+  onSelectModelOverride: (String) -> Unit = {},
   onSelectAction: (AiCodingAction) -> Unit,
   onRunAiCoding: (String) -> Unit,
   onCancelStreaming: () -> Unit,
@@ -145,6 +148,8 @@ fun AiEngineScreen(
         availableVoices = availableVoices,
         isVoiceSpeaking = isVoiceSpeaking,
         onOpenSetupTab = { selectedSubTab = 1 },
+        onSelectModelOverride = onSelectModelOverride,
+        onRefreshModels = onRefreshModels,
         onSelectAction = onSelectAction,
         onRunAiCoding = onRunAiCoding,
         onCancelStreaming = onCancelStreaming,
@@ -164,6 +169,7 @@ fun AiEngineScreen(
         onConnectAiKeyAuto = onConnectAiKeyAuto,
         onRemoveProviderKey = onRemoveProviderKey,
         onRefreshModels = onRefreshModels,
+        onSelectModelOverride = onSelectModelOverride,
         onUpdateCustomOpenAiUrl = onUpdateCustomOpenAiUrl,
       )
     }
@@ -180,6 +186,8 @@ private fun AiCodingStudioTab(
   availableVoices: List<VoiceOption>,
   isVoiceSpeaking: Boolean,
   onOpenSetupTab: () -> Unit,
+  onSelectModelOverride: (String) -> Unit,
+  onRefreshModels: () -> Unit,
   onSelectAction: (AiCodingAction) -> Unit,
   onRunAiCoding: (String) -> Unit,
   onCancelStreaming: () -> Unit,
@@ -198,7 +206,7 @@ private fun AiCodingStudioTab(
     modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    // 1. Prompt Input & Auto-Discovered Model Status
+    // 1. Prompt Input & Active Model Status Line ("Using <model>")
     item {
       GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -209,13 +217,19 @@ private fun AiCodingStudioTab(
           ) {
             Column(modifier = Modifier.weight(1f)) {
               Text("AI Coding Workspace", style = MaterialTheme.typography.titleLarge, color = glass.textPrimary)
-              val activeModelLabel =
-                geminiState.autoSelectedModel?.displayName
-                  ?: prefs.generalCodingModelId.ifBlank { "No verified free coding model" }
+              val activeModelId =
+                geminiState.autoSelectedModel?.id
+                  ?: prefs.generalCodingModelId.ifBlank { "" }
+              val statusLine =
+                geminiState.activeStatusLine.ifBlank {
+                  if (activeModelId.isNotBlank()) "Using $activeModelId"
+                  else "Connect API key to discover models"
+                }
               Text(
-                "${geminiState.activeProvider.label} • $activeModelLabel",
+                text = statusLine,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (geminiState.autoSelectedModel != null) glass.secondaryNeon else glass.warningColor,
+                color = if (activeModelId.isNotBlank()) glass.secondaryNeon else glass.warningColor,
+                modifier = Modifier.testTag("active_model_status_line"),
               )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -240,6 +254,15 @@ private fun AiCodingStudioTab(
                 }
               }
             }
+          }
+
+          if (geminiState.autoDiscoveredModels.isNotEmpty()) {
+            ModelOverrideDropdownRow(
+              geminiState = geminiState,
+              selectedOverrideId = prefs.manualModelOverrideId,
+              onSelectModelOverride = onSelectModelOverride,
+              onRefreshModels = onRefreshModels,
+            )
           }
 
           if (geminiState.autoSelectedModel == null && geminiState.noFreeModelReason != null) {
@@ -395,7 +418,7 @@ private fun AiCodingStudioTab(
       }
     }
 
-    // 2. Live Streaming Coding Canvas (Animation ONLY active while streaming)
+    // 2. Live Streaming Coding Canvas
     if (aiState.isStreamingActive) {
       item {
         val infiniteTransition = rememberInfiniteTransition(label = "ai_stream_pulse")
@@ -439,7 +462,7 @@ private fun AiCodingStudioTab(
       }
     }
 
-    // 3. AI Output & Selective Diff Review Card (Animation stopped cleanly; output persists)
+    // 3. AI Output & Selective Diff Review Card
     aiState.lastResult?.let { result ->
       item {
         AiChangeReviewCard(
@@ -450,6 +473,100 @@ private fun AiCodingStudioTab(
           onSpeakSummary = { onSpeakText(result.explanationMarkdown) },
         )
       }
+    }
+  }
+}
+
+@Composable
+private fun ModelOverrideDropdownRow(
+  geminiState: GeminiSetupState,
+  selectedOverrideId: String,
+  onSelectModelOverride: (String) -> Unit,
+  onRefreshModels: () -> Unit,
+) {
+  val glass = LocalNebulaGlass.current
+  var dropdownExpanded by remember { mutableStateOf(false) }
+  val labelText =
+    if (selectedOverrideId.isBlank()) {
+      "Model: Automatic (${geminiState.autoSelectedModel?.id ?: "Ranked"})"
+    } else {
+      "Model Override: $selectedOverrideId"
+    }
+
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Box(modifier = Modifier.weight(1f)) {
+      OutlinedButton(
+        onClick = { dropdownExpanded = true },
+        modifier = Modifier.fillMaxWidth().testTag("model_override_dropdown"),
+      ) {
+        Text(
+          text = labelText,
+          style = MaterialTheme.typography.labelSmall,
+          maxLines = 1,
+          modifier = Modifier.weight(1f),
+        )
+        Icon(Icons.Filled.ArrowDropDown, contentDescription = "Choose model override")
+      }
+      DropdownMenu(
+        expanded = dropdownExpanded,
+        onDismissRequest = { dropdownExpanded = false },
+      ) {
+        DropdownMenuItem(
+          text = {
+            Text(
+              "Automatic (Newest stable first)",
+              fontWeight = if (selectedOverrideId.isBlank()) FontWeight.Bold else FontWeight.Normal,
+              color = if (selectedOverrideId.isBlank()) glass.primaryNeon else glass.textPrimary,
+            )
+          },
+          onClick = {
+            dropdownExpanded = false
+            onSelectModelOverride("")
+          },
+          modifier = Modifier.testTag("model_override_automatic"),
+        )
+        geminiState.autoDiscoveredModels
+          .filter { it.supportsCodeGeneration }
+          .forEach { m ->
+            val isUnavail = m.id.lowercase() in geminiState.unavailableModelIds
+            val suffix =
+              when {
+                isUnavail -> " (Unavailable)"
+                m.isPreview -> " (Preview)"
+                else -> " (Stable)"
+              }
+            DropdownMenuItem(
+              text = {
+                Column {
+                  Text(
+                    "${m.id}$suffix",
+                    color = if (isUnavail) glass.errorColor else glass.textPrimary,
+                    fontWeight = if (selectedOverrideId == m.id) FontWeight.Bold else FontWeight.Normal,
+                  )
+                  Text(m.displayName, style = MaterialTheme.typography.labelSmall, color = glass.textMuted)
+                }
+              },
+              onClick = {
+                dropdownExpanded = false
+                onSelectModelOverride(m.id)
+              },
+            )
+          }
+      }
+    }
+
+    OutlinedButton(
+      onClick = onRefreshModels,
+      enabled = !geminiState.isRefreshingModels,
+      modifier = Modifier.testTag("refresh_models_button"),
+    ) {
+      Icon(Icons.Filled.Refresh, contentDescription = "Refresh models", modifier = Modifier.size(16.dp))
+      Spacer(Modifier.width(4.dp))
+      Text("Refresh models", style = MaterialTheme.typography.labelSmall)
     }
   }
 }
@@ -480,7 +597,7 @@ private fun AiChangeReviewCard(
         Column(modifier = Modifier.weight(1f)) {
           Text("AI Change Review", style = MaterialTheme.typography.titleLarge, color = glass.secondaryNeon)
           Text(
-            "Model: ${result.modelUsed} • ${result.proposedChanges.size} file(s)",
+            "Using ${result.modelUsed} • ${result.proposedChanges.size} file(s)",
             style = MaterialTheme.typography.labelSmall,
             color = glass.textMuted,
           )
@@ -645,6 +762,7 @@ private fun AiAutoDiscoveryTab(
   onConnectAiKeyAuto: (key: String, providerOverride: AiProviderKind?, save: Boolean) -> Unit,
   onRemoveProviderKey: (AiProviderKind) -> Unit,
   onRefreshModels: () -> Unit,
+  onSelectModelOverride: (String) -> Unit,
   onUpdateCustomOpenAiUrl: (String, String) -> Unit,
 ) {
   val glass = LocalNebulaGlass.current
@@ -665,7 +783,7 @@ private fun AiAutoDiscoveryTab(
             Column {
               Text("Smart AI Key & Auto-Discovery", style = MaterialTheme.typography.titleLarge, color = glass.textPrimary)
               Text(
-                "Enter only an API key. Nebula detects the provider, checks available models & free-tier eligibility, and picks the best free coding model automatically.",
+                "Enter your API key. Nebula discovers compatible text/chat models, ranks newest stable models first, caches them for 24 hours, and falls back automatically.",
                 style = MaterialTheme.typography.labelSmall,
                 color = glass.textSecondary,
               )
@@ -729,10 +847,11 @@ private fun AiAutoDiscoveryTab(
             OutlinedButton(
               onClick = onRefreshModels,
               enabled = hasAnyKey && !geminiState.isRefreshingModels,
+              modifier = Modifier.testTag("setup_refresh_models_button"),
             ) {
               Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
-              Text("Re-Scan")
+              Text(if (geminiState.isRefreshingModels) "Refreshing..." else "Refresh models")
             }
           }
 
@@ -741,6 +860,7 @@ private fun AiAutoDiscoveryTab(
               msg,
               style = MaterialTheme.typography.bodyMedium,
               color = if (geminiState.isError) glass.errorColor else NeonGreen,
+              modifier = Modifier.testTag("ai_connection_message"),
             )
           }
         }
@@ -773,22 +893,27 @@ private fun AiAutoDiscoveryTab(
       }
     }
 
-    // Auto-Selected Model + Honest Free Eligibility Report
+    // Active Engine, Model Override Dropdown & Auto-Fallback Queue
     item {
       GlassSurfaceCard(modifier = Modifier.fillMaxWidth(), accentBorder = glass.secondaryNeon) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          Text("ACTIVE AUTO-SELECTED ENGINE", style = MaterialTheme.typography.labelMedium, color = glass.secondaryNeon)
+          Text("ACTIVE MODEL & FALLBACK ORDER", style = MaterialTheme.typography.labelMedium, color = glass.secondaryNeon)
           val selected = geminiState.autoSelectedModel
           if (selected != null) {
             Text(selected.displayName, style = MaterialTheme.typography.titleLarge, color = NeonGreen)
             Text(
-              "ID: ${selected.id} • ${selected.pricingNote}",
+              text = geminiState.activeStatusLine.ifBlank { "Using ${selected.id}" },
+              style = MaterialTheme.typography.labelSmall,
+              color = glass.secondaryNeon,
+            )
+            Text(
+              "${selected.pricingNote}${if (geminiState.isUsingCachedModels) " • Loaded from 24h cache" else ""}",
               style = MaterialTheme.typography.labelSmall,
               color = glass.textSecondary,
             )
             if (geminiState.fallbackModels.isNotEmpty()) {
               Text(
-                "Auto-Fallback Queue: ${geminiState.fallbackModels.joinToString { it.id }}",
+                "Fallback Queue: ${geminiState.fallbackModels.joinToString { it.id }}",
                 style = MaterialTheme.typography.labelSmall,
                 color = glass.textMuted,
               )
@@ -796,9 +921,18 @@ private fun AiAutoDiscoveryTab(
           } else {
             Text(
               geminiState.noFreeModelReason
-                ?: "No verified free coding model selected yet. Connect an API key to auto-discover.",
+                ?: "No verified text/chat coding model selected yet. Connect an API key to auto-discover.",
               style = MaterialTheme.typography.bodyMedium,
               color = glass.warningColor,
+            )
+          }
+
+          if (geminiState.autoDiscoveredModels.isNotEmpty()) {
+            ModelOverrideDropdownRow(
+              geminiState = geminiState,
+              selectedOverrideId = prefs.manualModelOverrideId,
+              onSelectModelOverride = onSelectModelOverride,
+              onRefreshModels = onRefreshModels,
             )
           }
         }
@@ -808,12 +942,13 @@ private fun AiAutoDiscoveryTab(
     if (geminiState.autoDiscoveredModels.isNotEmpty()) {
       item {
         Text(
-          "DISCOVERED PROVIDER CATALOG (${geminiState.autoDiscoveredModels.size})",
+          "RANKED COMPATIBLE MODELS (${geminiState.autoDiscoveredModels.size})",
           style = MaterialTheme.typography.labelMedium,
           color = glass.secondaryNeon,
         )
       }
-      items(geminiState.autoDiscoveredModels.take(30), key = { "${it.provider.name}:${it.id}" }) { m ->
+      items(geminiState.autoDiscoveredModels.take(40), key = { "${it.provider.name}:${it.id}" }) { m ->
+        val isUnavailable = m.id.lowercase() in geminiState.unavailableModelIds
         GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
           Row(
             modifier = Modifier.padding(12.dp),
@@ -824,14 +959,26 @@ private fun AiAutoDiscoveryTab(
               Text(m.displayName, style = MaterialTheme.typography.titleMedium, color = glass.textPrimary)
               Text("${m.id} • ${m.pricingNote}", style = MaterialTheme.typography.labelSmall, color = glass.textMuted)
             }
+            val badgeText =
+              when {
+                isUnavailable -> "UNAVAILABLE"
+                m.isPreview -> "PREVIEW"
+                else -> "STABLE"
+              }
+            val badgeColor =
+              when {
+                isUnavailable -> glass.errorColor
+                m.isPreview -> glass.warningColor
+                else -> NeonGreen
+              }
             Surface(
-              color = (if (m.isFreeAccessible && m.supportsCodeGeneration) NeonGreen else glass.warningColor).copy(alpha = 0.16f),
+              color = badgeColor.copy(alpha = 0.16f),
               shape = RoundedCornerShape(6.dp),
             ) {
               Text(
-                if (m.isFreeAccessible && m.supportsCodeGeneration) "FREE CODING" else m.tierStatus.label,
+                badgeText,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (m.isFreeAccessible && m.supportsCodeGeneration) NeonGreen else glass.warningColor,
+                color = badgeColor,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
               )
             }

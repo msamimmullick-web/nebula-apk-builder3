@@ -537,22 +537,26 @@ object ProjectScaffolder {
           - name: Checkout repository
             uses: actions/checkout@v4
 
-          - name: Set up JDK 17
+          - name: Set up JDK 21
             uses: actions/setup-java@v4
             with:
-              java-version: '17'
+              java-version: '21'
               distribution: 'temurin'
 
           - name: Install Required Android SDK & Licenses
+            working-directory: ${'$'}{{ inputs.project_path || '.' }}
             run: |
-              SDK_API="${'$'}{{ inputs.compile_sdk || '$defaultCompileSdk' }}"
-              if [ -n "${'$'}{ANDROID_HOME:-}" ] && [ -x "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
-                yes | "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-                if [ ! -d "${'$'}ANDROID_HOME/platforms/android-${'$'}SDK_API" ]; then
-                  echo "Installing missing Android SDK platform android-${'$'}SDK_API..."
-                  "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-${'$'}SDK_API" "build-tools;35.0.0"
+              set -o pipefail
+              {
+                SDK_API="${'$'}{{ inputs.compile_sdk || '$defaultCompileSdk' }}"
+                if [ -n "${'$'}{ANDROID_HOME:-}" ] && [ -x "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+                  yes | "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+                  if [ ! -d "${'$'}ANDROID_HOME/platforms/android-${'$'}SDK_API" ]; then
+                    echo "Installing missing Android SDK platform android-${'$'}SDK_API..."
+                    "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-${'$'}SDK_API" "build-tools;35.0.0"
+                  fi
                 fi
-              fi
+              } 2>&1 | tee -a step_prepare.log
 
           - name: Setup Gradle
             uses: gradle/actions/setup-gradle@v4
@@ -562,12 +566,22 @@ object ProjectScaffolder {
           - name: Build APK
             working-directory: ${'$'}{{ inputs.project_path || '.' }}
             run: |
+              set +e
+              if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+                chmod +x ./gradlew
+                GRADLE_CMD="./gradlew"
+              else
+                GRADLE_CMD="gradle"
+              fi
               VARIANT="${'$'}{{ inputs.build_type || 'debug' }}"
               if [ "${'$'}VARIANT" = "release" ]; then
-                gradle assembleRelease --no-daemon --stacktrace
+                "${'$'}GRADLE_CMD" assembleRelease --no-daemon --console=plain > build.log 2>&1
               else
-                gradle assembleDebug --no-daemon --stacktrace
+                "${'$'}GRADLE_CMD" assembleDebug --no-daemon --console=plain > build.log 2>&1
               fi
+              STATUS=${'$'}?
+              tail -n 120 build.log
+              exit ${'$'}STATUS
 
           - name: Upload APK Artifact
             uses: actions/upload-artifact@v4
@@ -575,6 +589,93 @@ object ProjectScaffolder {
               name: nebula-${'$'}{{ inputs.build_type || 'debug' }}-apk
               path: ${'$'}{{ inputs.project_path || '.' }}/app/build/outputs/apk/**/*.apk
               if-no-files-found: error
+
+          - name: Annotate Failure Locations
+            if: failure()
+            working-directory: ${'$'}{{ inputs.project_path || '.' }}
+            shell: bash
+            run: |
+              set +e
+              python3 - <<'PY'
+              import os, re
+
+              cwd = os.getcwd().replace("\\", "/")
+              workspace = os.environ.get("GITHUB_WORKSPACE", "").replace("\\", "/").rstrip("/")
+              log_files = [p for p in ("build.log", "step_prepare.log") if os.path.isfile(p)]
+
+              def norm_path(p):
+                  p = p.replace("\\", "/").strip()
+                  if p.startswith("file://"):
+                      p = p[7:]
+                  if workspace and p.startswith(workspace + "/"):
+                      p = p[len(workspace) + 1:]
+                  if p.startswith(cwd + "/"):
+                      p = p[len(cwd) + 1:]
+                  for marker in ("app/src/", "src/main/", "app/build.gradle", "build.gradle", "settings.gradle"):
+                      idx = p.find(marker)
+                      if idx >= 0:
+                          return p[idx:]
+                  return p.lstrip("/")
+
+              def escape_msg(m):
+                  return m.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+              emitted = set()
+              lines = []
+              for lf in log_files:
+                  try:
+                      with open(lf, "r", encoding="utf-8", errors="replace") as fh:
+                          lines.extend(fh.read().splitlines())
+                  except Exception:
+                      pass
+
+              kotlin_re = re.compile(r"^e:\s*(?:file://)?(.+?\.kts?):(\d+)(?::(\d+))?:?\s*(.+)$")
+              java_re = re.compile(r"^(.+?\.java):(\d+)(?::(\d+))?:\s*(?:error|fatal error):\s*(.+)$", re.IGNORECASE)
+              aapt1_re = re.compile(r"^(?:ERROR:\s*)?(.+?\.xml):(\d+)(?::(\d+))?:\s*(?:error|AAPT\d?(?:\s+error)?|fatal error):\s*(.+)$", re.IGNORECASE)
+              aapt2_re = re.compile(r"^(?:AAPT\d?(?:\s+error)?|ERROR|\[Fatal Error\]):\s*(?:error:\s*)?(.+?\.xml):(\d+)(?::(\d+))?:?\s*(.+)$", re.IGNORECASE)
+              gradle_file_re = re.compile(r"(?:Build file|Script|file)\s+['\"]([^'\"]+)['\"]\s+line:\s*(\d+)", re.IGNORECASE)
+
+              for i, raw in enumerate(lines):
+                  s = raw.strip()
+                  if not s:
+                      continue
+                  matched = None
+                  m = kotlin_re.match(s)
+                  if m:
+                      matched = (norm_path(m.group(1)), m.group(2), m.group(3) or "1", m.group(4).strip())
+                  if not matched:
+                      m = java_re.match(s)
+                      if m:
+                          matched = (norm_path(m.group(1)), m.group(2), m.group(3) or "1", m.group(4).strip())
+                  if not matched:
+                      m = aapt1_re.match(s) or aapt2_re.match(s)
+                      if m:
+                          matched = (norm_path(m.group(1)), m.group(2), m.group(3) or "1", m.group(4).strip())
+                  if not matched:
+                      m = gradle_file_re.search(s)
+                      if m:
+                          msg = s
+                          for k in range(i + 1, min(len(lines), i + 10)):
+                              nxt = lines[k].strip()
+                              if nxt.startswith("> "):
+                                  msg = nxt[2:].strip()
+                                  break
+                          matched = (norm_path(m.group(1)), m.group(2), "1", msg)
+                  if matched:
+                      f, ln, col, msg = matched
+                      key = (f, ln, col, msg[:120])
+                      if key not in emitted:
+                          emitted.add(key)
+                          print(f"::error file={f},line={ln},col={col}::{escape_msg(msg)}")
+
+              if not emitted:
+                  fallback = [
+                      ln.strip() for ln in lines
+                      if any(tok in ln for tok in ("FAILURE:", "What went wrong:", "error:", "Exception", "Could not ", "generativelanguage.googleapis.com", "no longer available", "HTTP "))
+                  ]
+                  summary = " | ".join(fallback[-5:]) if fallback else "Build or workflow step failed. Check complete job logs."
+                  print(f"::error::{escape_msg(summary)}")
+              PY
     """.trimIndent()
 
   private fun generateMainActivityKotlin(config: ProjectCreationConfig): String {

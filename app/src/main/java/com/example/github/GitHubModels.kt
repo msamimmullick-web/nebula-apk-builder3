@@ -18,9 +18,16 @@ enum class ErrorCategory(val label: String) {
   GITHUB_ACTIONS("GitHub Actions"),
   APK_PACKAGING("APK Packaging"),
   SIGNING("Signing"),
+  API("AI / API"),
   NETWORK("Network"),
   OTHER("Build Error"),
 }
+
+data class CodeSnippetLine(
+  val lineNumber: Int,
+  val content: String,
+  val isErrorLine: Boolean,
+)
 
 data class ParsedBuildError(
   val id: String,
@@ -29,6 +36,7 @@ data class ParsedBuildError(
   val message: String,
   val filePath: String? = null,
   val lineNumber: Int? = null,
+  val columnNumber: Int? = null,
   val stageName: String = "",
   val timestamp: String = "",
   val fullDetail: String = "",

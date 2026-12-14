@@ -364,6 +364,8 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                 composable(ROUTE_BUILD) {
                   BuildCenterScreen(
                     projectName = uiState.activeProject?.name,
+                    projectFiles = uiState.activeProject?.files.orEmpty(),
+                    activeModelStatusLine = uiState.geminiState.activeStatusLine,
                     githubStatus = githubStatus,
                     buildState = uiState.buildState,
                     history = buildHistory,
@@ -400,7 +402,8 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                       viewModel.connectAiApiKeyWithAutoDiscovery(key, prov, save)
                     },
                     onRemoveProviderKey = { prov -> viewModel.removeAiProviderKey(prov) },
-                    onRefreshModels = { viewModel.refreshGeminiModels() },
+                    onRefreshModels = { viewModel.refreshGeminiModels(forceRefresh = true) },
+                    onSelectModelOverride = { modelId -> viewModel.selectModelOverride(modelId) },
                     onSelectAction = { action -> viewModel.selectAiAction(action) },
                     onRunAiCoding = { prompt -> viewModel.runAiCodingPrompt(prompt) },
                     onCancelStreaming = { viewModel.cancelAiStreaming() },

@@ -4,9 +4,11 @@ import android.content.Context
 import android.util.Base64
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.AiCodingAction
+import com.example.ai.DiscoveredGeminiModel
 import com.example.ai.GeminiApiClient
 import com.example.ai.GeminiCodingEngine
 import com.example.ai.GeminiDiscoveryResult
+import com.example.ai.GeminiGenerationResult
 import com.example.ai.ModelTierStatus
 import com.example.github.GitHubApiClient
 import com.example.github.GitHubValidationResult
@@ -177,17 +179,31 @@ class NebulaIdeIntegrationTest {
         val discovery = client.discoverModels("test-api-key")
         assertTrue(discovery is GeminiDiscoveryResult.Success)
         val models = (discovery as GeminiDiscoveryResult.Success).models
-        assertEquals(2, models.size)
+        // Non-generateContent / image-only models (imagen) are filtered out automatically
+        assertEquals(1, models.size)
 
         val flash = models.first { it.id == "gemini-2.5-flash" }
-        val imagen = models.first { it.id == "imagen-3.0-generate-002" }
         assertEquals(ModelTierStatus.FREE_TIER_ELIGIBLE, flash.tierStatus)
         assertTrue(flash.isEligibleForBuildRole)
-        assertFalse(imagen.isEligibleForBuildRole)
+
+        val syntheticImagen =
+          DiscoveredGeminiModel(
+            id = "imagen-3.0-generate-002",
+            fullName = "models/imagen-3.0-generate-002",
+            displayName = "Imagen 3",
+            description = "",
+            version = "002",
+            supportedGenerationMethods = listOf("predict"),
+            inputTokenLimit = 4096,
+            outputTokenLimit = 0,
+            supportsContentGeneration = false,
+            isGeminiFamily = false,
+            tierStatus = ModelTierStatus.UNVERIFIED,
+          )
 
         val engine = GeminiCodingEngine(client)
         // Enforce non-Gemini model blocked from Build Role
-        assertTrue(engine.validateBuildModelEligibility("imagen-3.0-generate-002", models).isFailure)
+        assertTrue(engine.validateBuildModelEligibility("imagen-3.0-generate-002", models + syntheticImagen).isFailure)
         assertTrue(engine.validateBuildModelEligibility("gemini-2.5-flash", models).isSuccess)
 
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -457,6 +473,171 @@ class NebulaIdeIntegrationTest {
           ghClient.downloadAndExtractApkArtifact(replacedCfg, 777L, outDir, "CloudDemo.apk").getOrThrow()
         assertTrue(downloadedApk.exists())
         assertEquals("PK_FAKE_APK_BINARY_CONTENT", downloadedApk.readText())
+      } finally {
+        server.stop(0)
+      }
+    }
+
+  @Test
+  fun `gemini paginated discovery ranking automatic fallback 404 429 403 and clean error messages`() =
+    runBlocking {
+      val attemptedModels = mutableListOf<String>()
+      val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+      server.createContext("/v1beta/models") { ex ->
+        val query = ex.requestURI.query.orEmpty()
+        if (query.contains("key=bad-key-403")) {
+          val err = """{"error":{"code":403,"message":"API key invalid or forbidden"}}""".toByteArray()
+          ex.sendResponseHeaders(403, err.size.toLong())
+          ex.responseBody.use { it.write(err) }
+          return@createContext
+        }
+        if (query.contains("key=empty-key")) {
+          val empty =
+            """
+            {
+              "models": [
+                {
+                  "name": "models/text-embedding-004",
+                  "displayName": "Text Embedding 004",
+                  "supportedGenerationMethods": ["embedContent"]
+                }
+              ]
+            }
+            """.trimIndent().toByteArray()
+          ex.sendResponseHeaders(200, empty.size.toLong())
+          ex.responseBody.use { it.write(empty) }
+          return@createContext
+        }
+
+        val json =
+          if (!query.contains("pageToken=page2")) {
+            """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-embedding-001",
+                  "displayName": "Gemini Embedding",
+                  "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-preview-tts",
+                  "displayName": "Gemini 2.5 Flash TTS",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-3.0-pro-preview",
+                  "displayName": "Gemini 3.0 Pro Preview",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash",
+                  "displayName": "Gemini 2.5 Flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ],
+              "nextPageToken": "page2"
+            }
+            """.trimIndent()
+          } else {
+            """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-3.5-flash",
+                  "displayName": "Gemini 3.5 Flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.0-flash",
+                  "displayName": "Gemini 2.0 Flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/imagen-3.0-generate-002",
+                  "displayName": "Imagen 3",
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ]
+            }
+            """.trimIndent()
+          }
+        val b = json.toByteArray()
+        ex.sendResponseHeaders(200, b.size.toLong())
+        ex.responseBody.use { it.write(b) }
+      }
+
+      server.createContext("/v1beta/models/gemini-3.5-flash:generateContent") { ex ->
+        val err = """{"error":{"code":404,"message":"This model is no longer available to new users."}}""".toByteArray()
+        ex.sendResponseHeaders(404, err.size.toLong())
+        ex.responseBody.use { it.write(err) }
+      }
+      server.createContext("/v1beta/models/gemini-2.5-flash:generateContent") { ex ->
+        val err = """{"error":{"code":429,"message":"Quota exceeded"}}""".toByteArray()
+        ex.sendResponseHeaders(429, err.size.toLong())
+        ex.responseBody.use { it.write(err) }
+      }
+      server.createContext("/v1beta/models/gemini-2.0-flash:generateContent") { ex ->
+        val ok =
+          """{"candidates":[{"content":{"parts":[{"text":"OK"}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"""
+            .toByteArray()
+        ex.sendResponseHeaders(200, ok.size.toLong())
+        ex.responseBody.use { it.write(ok) }
+      }
+      server.start()
+
+      try {
+        val client = GeminiApiClient(baseUrl = "http://127.0.0.1:${server.address.port}/v1beta")
+
+        // 1. Pagination + filtering + newest stable before preview ranking
+        val res = client.discoverModels("valid-key")
+        assertTrue(res is GeminiDiscoveryResult.Success)
+        val rankedIds = (res as GeminiDiscoveryResult.Success).models.map { it.id }
+        assertEquals(
+          listOf("gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.0-pro-preview"),
+          rankedIds,
+        )
+
+        // JSON cache round-trip preserves order & version metadata
+        val cachedJson = DiscoveredGeminiModel.listToJson((res).models)
+        val restored = DiscoveredGeminiModel.listFromJson(cachedJson)
+        assertEquals(rankedIds, restored.map { it.id })
+        assertTrue(restored.last().isPreview)
+
+        // 2. Automatic fallback: 404 (gemini-3.5-flash) -> 429 (gemini-2.5-flash) -> 200 (gemini-2.0-flash)
+        val genRes =
+          client.generateContentWithFallback(
+            apiKey = "valid-key",
+            rankedModelIds = rankedIds,
+            systemInstruction = "Be concise",
+            userPrompt = "Hi",
+            onAttemptingModel = { attemptedModels.add(it) },
+          )
+        assertTrue(genRes is GeminiGenerationResult.Success)
+        assertEquals("gemini-2.0-flash", (genRes as GeminiGenerationResult.Success).modelUsed)
+        assertEquals(listOf("gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.0-flash"), attemptedModels)
+        assertTrue(client.isModelUnavailableForSession("gemini-3.5-flash"))
+        assertTrue(client.isModelUnavailableForSession("gemini-2.5-flash"))
+
+        // Second call skips session-unavailable models immediately
+        val secondAttempts = mutableListOf<String>()
+        val genRes2 =
+          client.generateContentWithFallback(
+            apiKey = "valid-key",
+            rankedModelIds = rankedIds,
+            systemInstruction = "Be concise",
+            userPrompt = "Hi again",
+            onAttemptingModel = { secondAttempts.add(it) },
+          )
+        assertTrue(genRes2 is GeminiGenerationResult.Success)
+        assertEquals(listOf("gemini-2.0-flash"), secondAttempts)
+
+        // 3. Human-readable errors (no raw JSON braces) for 403 & empty filtered list
+        val err403 = client.discoverModels("bad-key-403") as GeminiDiscoveryResult.Failure
+        assertFalse(err403.message.contains("{"))
+        assertTrue(err403.message.contains("API key", ignoreCase = true))
+
+        val emptyErr = client.discoverModels("empty-key") as GeminiDiscoveryResult.Failure
+        assertTrue(emptyErr.message.contains("No text or chat Gemini models", ignoreCase = true))
       } finally {
         server.stop(0)
       }

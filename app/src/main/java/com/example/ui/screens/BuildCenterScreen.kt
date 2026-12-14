@@ -5,13 +5,13 @@ import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,6 +32,8 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
@@ -69,9 +71,11 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.example.data.db.BuildHistoryEntity
 import com.example.github.BuildLogParser
+import com.example.github.ErrorCategory
 import com.example.github.ParsedBuildError
 import com.example.github.StageState
 import com.example.project.ApkArchiveDetails
+import com.example.project.ProjectFile
 import com.example.security.GitHubPublicStatus
 import com.example.ui.components.GlassSurfaceCard
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -87,6 +91,8 @@ import java.util.Locale
 @Composable
 fun BuildCenterScreen(
   projectName: String?,
+  projectFiles: List<ProjectFile> = emptyList(),
+  activeModelStatusLine: String = "",
   githubStatus: GitHubPublicStatus,
   buildState: BuildWorkflowState,
   history: List<BuildHistoryEntity>,
@@ -112,6 +118,7 @@ fun BuildCenterScreen(
   var pendingSaveSourceFile by remember { mutableStateOf<File?>(null) }
   var showApkInfoDialog by remember { mutableStateOf(false) }
   var showComparisonDialog by remember { mutableStateOf(false) }
+  var fullLogExpanded by remember { mutableStateOf(false) }
 
   var elapsedSec by remember { mutableLongStateOf(0L) }
   LaunchedEffect(buildState.isBuilding, buildState.buildStartedAtMs) {
@@ -139,7 +146,7 @@ fun BuildCenterScreen(
     modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    // 1. GitHub Cloud Build Trigger & Variant Card (100% Independent of AI)
+    // 1. GitHub Cloud Build Trigger & Variant Card
     item {
       GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -155,6 +162,14 @@ fun BuildCenterScreen(
                 style = MaterialTheme.typography.bodyMedium,
                 color = glass.textSecondary,
               )
+              if (activeModelStatusLine.isNotBlank()) {
+                Text(
+                  text = activeModelStatusLine,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = glass.secondaryNeon,
+                  modifier = Modifier.testTag("build_center_ai_status_line"),
+                )
+              }
             }
             if (buildState.isBuilding) {
               OutlinedButton(onClick = onCancelMonitor) {
@@ -251,145 +266,222 @@ fun BuildCenterScreen(
       }
     }
 
-    // 3. Latest Build Output & APK Card (Strictly ONE primary APK button: Download APK -> Save APK)
-    buildState.latestResult?.let { result ->
+    // 3. Latest Build Result -> APK Card OR Detailed Failure Error Cards + Expandable Full Log
+    val failedResult = buildState.latestResult?.takeIf { !it.succeeded }
+    val hasNonResultFailure = buildState.latestResult == null && !buildState.errorMessage.isNullOrBlank()
+    val succeededResult = buildState.latestResult?.takeIf { it.succeeded }
+
+    if (succeededResult != null) {
       item {
-        if (result.succeeded) {
-          val artifact = result.artifact
-          val localFile = result.localApkFilePath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
-          val apkDisplayName = localFile?.name ?: "${result.projectName}-${result.versionName}-${result.buildVariant}.apk"
-          val sizeLabel =
-            (localFile?.length() ?: artifact?.sizeInBytes)?.let { Formatter.formatShortFileSize(context, it) } ?: "Unknown"
+        val artifact = succeededResult.artifact
+        val localFile = succeededResult.localApkFilePath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
+        val apkDisplayName =
+          localFile?.name ?: "${succeededResult.projectName}-${succeededResult.versionName}-${succeededResult.buildVariant}.apk"
+        val sizeLabel =
+          (localFile?.length() ?: artifact?.sizeInBytes)?.let { Formatter.formatShortFileSize(context, it) } ?: "Unknown"
 
-          GlassSurfaceCard(modifier = Modifier.fillMaxWidth().testTag("apk_output_card"), accentBorder = NeonGreen) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-              Text("BUILD SUCCESSFUL", style = MaterialTheme.typography.headlineMedium, color = NeonGreen)
-              Text(
-                "${result.githubRepoFullName} • ${result.workflowName} • Run #${result.runId}",
-                style = MaterialTheme.typography.labelSmall,
-                color = glass.secondaryNeon,
-              )
-              Text(
-                "APK: $apkDisplayName ($sizeLabel) • ${result.buildVariant.uppercase()} • ${result.durationMs / 1000L}s",
-                style = MaterialTheme.typography.bodyMedium,
-                color = glass.textPrimary,
-              )
+        GlassSurfaceCard(modifier = Modifier.fillMaxWidth().testTag("apk_output_card"), accentBorder = NeonGreen) {
+          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("BUILD SUCCESSFUL", style = MaterialTheme.typography.headlineMedium, color = NeonGreen)
+            Text(
+              "${succeededResult.githubRepoFullName} • ${succeededResult.workflowName} • Run #${succeededResult.runId}",
+              style = MaterialTheme.typography.labelSmall,
+              color = glass.secondaryNeon,
+            )
+            Text(
+              "APK: $apkDisplayName ($sizeLabel) • ${succeededResult.buildVariant.uppercase()} • ${succeededResult.durationMs / 1000L}s",
+              style = MaterialTheme.typography.bodyMedium,
+              color = glass.textPrimary,
+            )
 
-              // SINGLE PRIMARY APK ACTION BUTTON RULE:
-              // Render "Save APK" once localFile exists; otherwise render "Download APK". Never both primary buttons!
-              if (localFile != null) {
-                Button(
-                  onClick = {
-                    pendingSaveSourceFile = localFile
-                    saveApkLauncher.launch(localFile.name)
-                  },
-                  colors = ButtonDefaults.buttonColors(containerColor = glass.primaryNeon, contentColor = glass.onPrimaryAction),
-                  modifier = Modifier.fillMaxWidth().testTag("save_apk_button"),
-                ) {
-                  Icon(Icons.Filled.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                  Spacer(Modifier.width(6.dp))
-                  Text("Save APK", fontWeight = FontWeight.Bold)
-                }
-              } else if (artifact != null) {
-                Button(
-                  onClick = { onDownloadArtifact(result.historyId, artifact.artifactId, apkDisplayName) {} },
-                  enabled = buildState.isDownloadingArtifactId != artifact.artifactId,
-                  colors = ButtonDefaults.buttonColors(containerColor = glass.primaryNeon, contentColor = glass.onPrimaryAction),
-                  modifier = Modifier.fillMaxWidth().testTag("download_apk_button"),
-                ) {
-                  if (buildState.isDownloadingArtifactId == artifact.artifactId) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = glass.onPrimaryAction)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Downloading ${(buildState.downloadProgress * 100).toInt()}%...")
-                  } else {
-                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Download APK", fontWeight = FontWeight.Bold)
-                  }
-                }
+            if (localFile != null) {
+              Button(
+                onClick = {
+                  pendingSaveSourceFile = localFile
+                  saveApkLauncher.launch(localFile.name)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = glass.primaryNeon, contentColor = glass.onPrimaryAction),
+                modifier = Modifier.fillMaxWidth().testTag("save_apk_button"),
+              ) {
+                Icon(Icons.Filled.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Save APK", fontWeight = FontWeight.Bold)
               }
-
-              // Secondary APK & Run Actions (Copy APK URL is always cleanly separated)
-              Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                  onClick = {
-                    val url = result.webRunUrl.ifBlank { "https://github.com/${result.githubRepoFullName}/actions/runs/${result.runId}" }
-                    clipboard.setText(AnnotatedString(url))
-                    onShowMessage("Copied APK workflow run URL")
-                  },
-                  modifier = Modifier.weight(1f).testTag("copy_apk_url_button"),
-                ) {
-                  Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                  Spacer(Modifier.width(4.dp))
-                  Text("Copy APK URL", style = MaterialTheme.typography.labelSmall)
-                }
-                if (localFile != null) {
-                  OutlinedButton(
-                    onClick = {
-                      onInspectApkFile(localFile)
-                      showApkInfoDialog = true
-                    },
-                    modifier = Modifier.weight(1f).testTag("inspect_apk_button"),
-                  ) {
-                    Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Inspect APK", style = MaterialTheme.typography.labelSmall)
-                  }
-                }
-                OutlinedButton(
-                  onClick = { logsModalData = result.buildLogs to result.parsedErrors },
-                  modifier = Modifier.weight(1f),
-                ) {
-                  Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(15.dp))
-                  Spacer(Modifier.width(4.dp))
-                  Text("Logs", style = MaterialTheme.typography.labelSmall)
+            } else if (artifact != null) {
+              Button(
+                onClick = { onDownloadArtifact(succeededResult.historyId, artifact.artifactId, apkDisplayName) {} },
+                enabled = buildState.isDownloadingArtifactId != artifact.artifactId,
+                colors = ButtonDefaults.buttonColors(containerColor = glass.primaryNeon, contentColor = glass.onPrimaryAction),
+                modifier = Modifier.fillMaxWidth().testTag("download_apk_button"),
+              ) {
+                if (buildState.isDownloadingArtifactId == artifact.artifactId) {
+                  CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = glass.onPrimaryAction)
+                  Spacer(Modifier.width(6.dp))
+                  Text("Downloading ${(buildState.downloadProgress * 100).toInt()}%...")
+                } else {
+                  Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(Modifier.width(6.dp))
+                  Text("Download APK", fontWeight = FontWeight.Bold)
                 }
               }
             }
-          }
-        } else {
-          // BUILD FAILED -> Error Center Summary + Optional AI Repair
-          GlassSurfaceCard(modifier = Modifier.fillMaxWidth().testTag("build_failed_card"), accentBorder = glass.errorColor) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+              OutlinedButton(
+                onClick = {
+                  val url =
+                    succeededResult.webRunUrl.ifBlank {
+                      "https://github.com/${succeededResult.githubRepoFullName}/actions/runs/${succeededResult.runId}"
+                    }
+                  clipboard.setText(AnnotatedString(url))
+                  onShowMessage("Copied APK workflow run URL")
+                },
+                modifier = Modifier.weight(1f).testTag("copy_apk_url_button"),
               ) {
-                Text("BUILD FAILED", style = MaterialTheme.typography.headlineMedium, color = glass.errorColor)
-                Text("${result.parsedErrors.size} categorized error(s)", style = MaterialTheme.typography.labelSmall, color = glass.warningColor)
+                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Copy APK URL", style = MaterialTheme.typography.labelSmall)
               }
-
-              result.parsedErrors.take(3).forEach { err ->
-                Surface(color = glass.errorColor.copy(alpha = 0.12f), shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
-                  Column(modifier = Modifier.padding(8.dp)) {
-                    Text("${err.category.label} • ${err.stageName}", style = MaterialTheme.typography.labelSmall, color = glass.warningColor)
-                    Text(err.message, style = MaterialTheme.typography.bodyMedium, color = glass.textPrimary)
-                  }
-                }
-              }
-
-              Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
-                  onClick = { logsModalData = result.buildLogs to result.parsedErrors },
-                  modifier = Modifier.weight(1f).testTag("open_error_center_button"),
-                ) {
-                  Icon(Icons.Filled.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
-                  Spacer(Modifier.width(4.dp))
-                  Text("Error Center & Logs")
-                }
+              if (localFile != null) {
                 OutlinedButton(
-                  onClick = onAnalyzeFailure,
-                  enabled = !buildState.isAnalyzingFailure,
-                  modifier = Modifier.weight(1f).testTag("analyze_build_failure_button"),
+                  onClick = {
+                    onInspectApkFile(localFile)
+                    showApkInfoDialog = true
+                  },
+                  modifier = Modifier.weight(1f).testTag("inspect_apk_button"),
                 ) {
-                  if (buildState.isAnalyzingFailure) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                  } else {
-                    Icon(Icons.Filled.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
-                  }
+                  Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(15.dp))
                   Spacer(Modifier.width(4.dp))
-                  Text("AI Fix (Optional)")
+                  Text("Inspect APK", style = MaterialTheme.typography.labelSmall)
+                }
+              }
+              OutlinedButton(
+                onClick = { logsModalData = succeededResult.buildLogs to succeededResult.parsedErrors },
+                modifier = Modifier.weight(1f),
+              ) {
+                Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Logs", style = MaterialTheme.typography.labelSmall)
+              }
+            }
+          }
+        }
+      }
+    } else if (failedResult != null || hasNonResultFailure) {
+      val rawLogsText =
+        failedResult?.buildLogs?.ifBlank { buildState.errorMessage.orEmpty() }
+          ?: buildState.errorMessage.orEmpty()
+      val errorCards: List<ParsedBuildError> =
+        failedResult?.parsedErrors?.takeIf { it.isNotEmpty() }
+          ?: BuildLogParser.parseBuildLogs(
+            rawLogs = rawLogsText,
+            fallbackErrorMessage = buildState.errorMessage ?: "Build failed.",
+          )
+
+      item {
+        GlassSurfaceCard(modifier = Modifier.fillMaxWidth().testTag("build_failed_card"), accentBorder = glass.errorColor) {
+          Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text("BUILD FAILED", style = MaterialTheme.typography.headlineMedium, color = glass.errorColor)
+              Text(
+                "${errorCards.size} error(s)",
+                style = MaterialTheme.typography.labelSmall,
+                color = glass.errorColor,
+              )
+            }
+
+            errorCards.forEachIndexed { idx, err ->
+              BuildErrorLocationCard(
+                index = idx,
+                error = err,
+                projectFiles = projectFiles,
+                onCopyError = {
+                  clipboard.setText(AnnotatedString(BuildLogParser.formatAllErrorsForCopy(listOf(err))))
+                  onShowMessage("Copied error details")
+                },
+              )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+              Button(
+                onClick = { logsModalData = rawLogsText to errorCards },
+                modifier = Modifier.weight(1f).testTag("open_error_center_button"),
+              ) {
+                Icon(Icons.Filled.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Error Center")
+              }
+              OutlinedButton(
+                onClick = onAnalyzeFailure,
+                enabled = !buildState.isAnalyzingFailure,
+                modifier = Modifier.weight(1f).testTag("analyze_build_failure_button"),
+              ) {
+                if (buildState.isAnalyzingFailure) {
+                  CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                  Icon(Icons.Filled.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                }
+                Spacer(Modifier.width(4.dp))
+                Text("AI Fix (Optional)")
+              }
+            }
+
+            // Expandable Full Raw Build Log Section
+            Surface(
+              color = glass.canvasBg.copy(alpha = 0.72f),
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  TextButton(
+                    onClick = { fullLogExpanded = !fullLogExpanded },
+                    modifier = Modifier.testTag("expand_full_build_log_button"),
+                  ) {
+                    Icon(
+                      if (fullLogExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                      contentDescription = if (fullLogExpanded) "Collapse full log" else "Expand full log",
+                      tint = glass.secondaryNeon,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                      if (fullLogExpanded) "Hide Full Build Log" else "Show Full Build Log",
+                      color = glass.secondaryNeon,
+                    )
+                  }
+                  IconButton(
+                    onClick = {
+                      clipboard.setText(AnnotatedString(rawLogsText))
+                      onShowMessage("Copied complete build log")
+                    },
+                  ) {
+                    Icon(Icons.Filled.ContentCopy, contentDescription = "Copy full build log", modifier = Modifier.size(16.dp))
+                  }
+                }
+                if (fullLogExpanded) {
+                  Column(
+                    modifier =
+                      Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .verticalScroll(rememberScrollState())
+                        .testTag("expandable_full_build_log_body"),
+                  ) {
+                    Text(
+                      text = rawLogsText.ifBlank { "No workflow log lines captured." },
+                      fontFamily = JetBrainsMonoFontFamily,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = glass.textPrimary,
+                    )
+                  }
                 }
               }
             }
@@ -566,32 +658,16 @@ fun BuildCenterScreen(
 
           if (parsedErrors.isNotEmpty()) {
             Text("Parsed Errors (${parsedErrors.size})", style = MaterialTheme.typography.labelMedium, color = glass.errorColor)
-            parsedErrors.forEach { err ->
-              Surface(color = glass.errorColor.copy(alpha = 0.12f), shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                  ) {
-                    Text(
-                      "${err.category.label} • ${err.filePath ?: err.stageName}${err.lineNumber?.let { ":$it" } ?: ""}",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = glass.warningColor,
-                    )
-                    IconButton(
-                      onClick = {
-                        clipboard.setText(AnnotatedString("${err.title}\n${err.fullDetail}"))
-                        onShowMessage("Copied error details")
-                      },
-                      modifier = Modifier.size(26.dp),
-                    ) {
-                      Icon(Icons.Filled.ContentCopy, contentDescription = "Copy error", modifier = Modifier.size(14.dp))
-                    }
-                  }
-                  Text(err.fullDetail, fontFamily = JetBrainsMonoFontFamily, style = MaterialTheme.typography.labelSmall, color = glass.textPrimary)
-                }
-              }
+            parsedErrors.forEachIndexed { idx, err ->
+              BuildErrorLocationCard(
+                index = idx,
+                error = err,
+                projectFiles = projectFiles,
+                onCopyError = {
+                  clipboard.setText(AnnotatedString("${err.title}\n${err.message}\n${err.fullDetail}"))
+                  onShowMessage("Copied error details")
+                },
+              )
             }
           }
 
@@ -663,6 +739,135 @@ fun BuildCenterScreen(
       },
       confirmButton = { TextButton(onClick = { showComparisonDialog = false }) { Text("Close") } },
     )
+  }
+}
+
+@Composable
+fun BuildErrorLocationCard(
+  index: Int,
+  error: ParsedBuildError,
+  projectFiles: List<ProjectFile>,
+  onCopyError: () -> Unit,
+) {
+  val glass = LocalNebulaGlass.current
+  val snippetLines =
+    remember(error.filePath, error.lineNumber, projectFiles) {
+      BuildLogParser.extractCodeSnippet(
+        projectFiles = projectFiles,
+        filePath = error.filePath,
+        lineNumber = error.lineNumber,
+        contextLines = 2,
+      )
+    }
+
+  val fileName = error.filePath?.substringAfterLast('/')?.ifBlank { error.filePath }
+  val lineText =
+    error.lineNumber?.let { ln ->
+      val colText = error.columnNumber?.let { c -> ":$c" }.orEmpty()
+      "Line $ln$colText"
+    }
+
+  Surface(
+    color = glass.errorColor.copy(alpha = 0.10f),
+    shape = RoundedCornerShape(10.dp),
+    modifier = Modifier.fillMaxWidth().testTag("build_error_card_$index"),
+  ) {
+    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = fileName ?: "${error.category.label} • ${error.stageName.ifBlank { error.title }}",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = glass.textPrimary,
+          )
+          if (!error.filePath.isNullOrBlank()) {
+            Text(
+              text = error.filePath,
+              style = MaterialTheme.typography.labelSmall,
+              color = glass.textMuted,
+            )
+          }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+          if (lineText != null) {
+            Surface(
+              color = glass.errorColor.copy(alpha = 0.22f),
+              shape = RoundedCornerShape(6.dp),
+            ) {
+              Text(
+                text = lineText,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = glass.errorColor,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+              )
+            }
+          }
+          IconButton(onClick = onCopyError, modifier = Modifier.size(28.dp)) {
+            Icon(Icons.Filled.ContentCopy, contentDescription = "Copy error", tint = glass.textSecondary, modifier = Modifier.size(15.dp))
+          }
+        }
+      }
+
+      // Error message strictly in red
+      Text(
+        text = error.message.ifBlank { error.fullDetail.ifBlank { error.title } },
+        style = MaterialTheme.typography.bodyMedium,
+        fontWeight = FontWeight.Medium,
+        color = glass.errorColor,
+        modifier = Modifier.testTag("build_error_message_$index"),
+      )
+
+      // 2-before / 2-after code snippet with failing line highlighted in red
+      if (snippetLines.isNotEmpty()) {
+        Column(
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .background(glass.canvasBg.copy(alpha = 0.90f), RoundedCornerShape(8.dp))
+              .padding(vertical = 6.dp)
+              .testTag("build_error_snippet_$index"),
+        ) {
+          snippetLines.forEach { snippetLine ->
+            val bgColor =
+              if (snippetLine.isErrorLine) glass.errorColor.copy(alpha = 0.25f)
+              else glass.canvasBg.copy(alpha = 0f)
+            val textColor =
+              if (snippetLine.isErrorLine) glass.errorColor
+              else glass.textSecondary
+            Row(
+              modifier =
+                Modifier
+                  .fillMaxWidth()
+                  .background(bgColor)
+                  .padding(horizontal = 8.dp, vertical = 2.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = if (snippetLine.isErrorLine) "> ${snippetLine.lineNumber}" else "  ${snippetLine.lineNumber}",
+                fontFamily = JetBrainsMonoFontFamily,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (snippetLine.isErrorLine) FontWeight.Bold else FontWeight.Normal,
+                color = textColor,
+                modifier = Modifier.width(44.dp),
+              )
+              Text(
+                text = snippetLine.content,
+                fontFamily = JetBrainsMonoFontFamily,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (snippetLine.isErrorLine) FontWeight.Bold else FontWeight.Normal,
+                color = textColor,
+              )
+            }
+          }
+        }
+      }
+    }
   }
 }
 

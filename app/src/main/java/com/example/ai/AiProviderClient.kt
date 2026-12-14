@@ -12,6 +12,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
@@ -24,6 +25,8 @@ data class DiscoveredAiModel(
   val isFreeAccessible: Boolean,
   val contextLength: Int = 0,
   val pricingNote: String = "",
+  val isPreview: Boolean = false,
+  val parsedVersion: ParsedModelVersion = ParsedModelVersion(),
 )
 
 data class AiAutoDiscoveryResult(
@@ -34,6 +37,7 @@ data class AiAutoDiscoveryResult(
   val fallbackModels: List<DiscoveredAiModel>,
   val statusMessage: String,
   val noFreeModelAvailable: Boolean = false,
+  val rawGeminiModels: List<DiscoveredGeminiModel> = emptyList(),
 )
 
 class AiProviderClient(
@@ -70,31 +74,29 @@ class AiProviderClient(
     return when (val res = geminiClient.discoverModels(apiKey)) {
       is GeminiDiscoveryResult.Failure -> Result.failure(IllegalStateException(res.message))
       is GeminiDiscoveryResult.Success -> {
+        val rankedGemini = GeminiApiClient.filterAndRankTextChatModels(res.models)
         val mapped =
-          res.models.map { m ->
-            val isCoding = m.supportsContentGeneration && m.isGeminiFamily
-            val isFree = m.tierStatus == ModelTierStatus.FREE_TIER_ELIGIBLE && isCoding
+          rankedGemini.map { m ->
+            val stability = if (m.isPreview) "Preview" else "Stable"
             DiscoveredAiModel(
               id = m.id,
               displayName = m.displayName,
               provider = AiProviderKind.GOOGLE_GEMINI,
-              supportsCodeGeneration = isCoding,
+              supportsCodeGeneration = m.supportsContentGeneration,
               tierStatus = m.tierStatus,
-              isFreeAccessible = isFree,
+              isFreeAccessible = m.tierStatus != ModelTierStatus.PAID_OR_RESTRICTED,
               contextLength = m.inputTokenLimit,
-              pricingNote =
-                if (isFree) "Gemini API free-tier eligible"
-                else m.tierStatus.label,
+              pricingNote = "$stability • ${m.tierStatus.label}",
+              isPreview = m.isPreview,
+              parsedVersion = m.parsedVersion,
             )
           }
-        val rankedFree = rankCodingModels(mapped.filter { it.isFreeAccessible && it.supportsCodeGeneration })
-        val selected = rankedFree.firstOrNull()
-        val noFree = selected == null
+        val selected = mapped.firstOrNull()
         val msg =
           if (selected != null) {
-            "Connected to Google Gemini. Auto-selected best free coding model: ${selected.displayName} (${selected.id})."
+            "Discovered ${mapped.size} compatible model(s). Using ${selected.id}."
           } else {
-            "Connected to Google Gemini, but no verified free-tier coding model was reported for this key."
+            "No text or chat Gemini models supporting generateContent were found for this API key."
           }
         Result.success(
           AiAutoDiscoveryResult(
@@ -102,9 +104,10 @@ class AiProviderClient(
             validKey = true,
             models = mapped,
             selectedModel = selected,
-            fallbackModels = rankedFree.drop(1),
+            fallbackModels = mapped.drop(1),
             statusMessage = msg,
-            noFreeModelAvailable = noFree,
+            noFreeModelAvailable = selected == null,
+            rawGeminiModels = rankedGemini,
           ),
         )
       }
@@ -122,7 +125,13 @@ class AiProviderClient(
       httpClient.newCall(req).execute().use { resp ->
         val body = resp.body?.string().orEmpty()
         if (!resp.isSuccessful) {
-          return Result.failure(IllegalStateException("OpenRouter HTTP ${resp.code}: ${extractOpenAiErr(body)}"))
+          val readable =
+            when (resp.code) {
+              400, 401, 403 -> "Invalid or unauthorized OpenRouter API key (HTTP ${resp.code})."
+              429 -> "OpenRouter rate limit reached (HTTP 429). Try again shortly."
+              else -> "OpenRouter HTTP ${resp.code}: ${extractOpenAiErr(body)}"
+            }
+          return Result.failure(IllegalStateException(readable))
         }
         val arr = JSONObject(body).optJSONArray("data") ?: JSONArray()
         val list = mutableListOf<DiscoveredAiModel>()
@@ -147,6 +156,8 @@ class AiProviderClient(
               isFreeAccessible = isFree,
               contextLength = ctx,
               pricingNote = if (isFree) "OpenRouter $0.00 / free route" else "Paid OpenRouter model",
+              isPreview = GeminiApiClient.isPreviewModel(id, name),
+              parsedVersion = GeminiApiClient.parseModelVersion(id),
             ),
           )
         }
@@ -154,7 +165,7 @@ class AiProviderClient(
         val selected = rankedFree.firstOrNull()
         val msg =
           if (selected != null) {
-            "Connected to OpenRouter (${list.size} models). Auto-selected free coding model: ${selected.id}."
+            "Connected to OpenRouter (${list.size} models). Using ${selected.id}."
           } else {
             "Connected to OpenRouter, but no free-tier (:free / zero-cost) coding models are currently listed."
           }
@@ -171,7 +182,7 @@ class AiProviderClient(
         )
       }
     } catch (e: Exception) {
-      Result.failure(e)
+      Result.failure(IllegalStateException(GeminiApiClient.formatReadableNetworkError(e)))
     }
   }
 
@@ -190,9 +201,12 @@ class AiProviderClient(
       httpClient.newCall(req).execute().use { resp ->
         val body = resp.body?.string().orEmpty()
         if (!resp.isSuccessful) {
-          return Result.failure(
-            IllegalStateException("Provider HTTP ${resp.code}: ${extractOpenAiErr(body)}"),
-          )
+          val readable =
+            when (resp.code) {
+              400, 401, 403 -> "Invalid or unauthorized API key for endpoint (HTTP ${resp.code})."
+              else -> "Provider HTTP ${resp.code}: ${extractOpenAiErr(body)}"
+            }
+          return Result.failure(IllegalStateException(readable))
         }
         val arr = JSONObject(body).optJSONArray("data") ?: JSONArray()
         val models =
@@ -211,6 +225,8 @@ class AiProviderClient(
                   tierStatus = ModelTierStatus.UNVERIFIED,
                   isFreeAccessible = false,
                   pricingNote = "Provider billing controlled by endpoint",
+                  isPreview = GeminiApiClient.isPreviewModel(id),
+                  parsedVersion = GeminiApiClient.parseModelVersion(id),
                 ),
               )
             }
@@ -234,12 +250,12 @@ class AiProviderClient(
         )
       }
     } catch (e: Exception) {
-      Result.failure(e)
+      Result.failure(IllegalStateException(GeminiApiClient.formatReadableNetworkError(e)))
     }
   }
 
   /**
-   * Streams coding output token-by-token using SSE (`streamGenerateContent?alt=sse` for Gemini
+   * Streams coding output token-by-token using SSE (`streamGenerateContent?key=...&alt=sse` for Gemini
    * or `chat/completions` `stream: true` for OpenRouter/OpenAI-compatible providers).
    */
   suspend fun streamGenerate(
@@ -271,6 +287,7 @@ class AiProviderClient(
   ): GeminiGenerationResult =
     suspendCancellableCoroutine { cont ->
       val normalizedModel = modelId.removePrefix("models/").trim()
+      val cleanKey = apiKey.trim()
       val payload =
         JSONObject().apply {
           if (systemInstruction.isNotBlank()) {
@@ -300,10 +317,11 @@ class AiProviderClient(
         }
 
       val started = System.currentTimeMillis()
+      val encodedKey = URLEncoder.encode(cleanKey, "UTF-8")
       val req =
         Request.Builder()
-          .url("$geminiBaseUrl/models/$normalizedModel:streamGenerateContent?alt=sse")
-          .addHeader("x-goog-api-key", apiKey.trim())
+          .url("$geminiBaseUrl/models/$normalizedModel:streamGenerateContent?key=$encodedKey&alt=sse")
+          .addHeader("x-goog-api-key", cleanKey)
           .addHeader("Content-Type", "application/json")
           .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
           .build()
@@ -315,19 +333,22 @@ class AiProviderClient(
         call.execute().use { resp ->
           if (!resp.isSuccessful) {
             val errBody = resp.body?.string().orEmpty()
+            val readable = GeminiApiClient.formatReadableHttpError(resp.code, errBody, isDiscovery = false)
+            val unavailable = GeminiApiClient.shouldFallbackOnFailure(resp.code, errBody + " " + readable, resp.code == 429)
             val quota = resp.code == 429 || errBody.contains("quota", ignoreCase = true)
             cont.resume(
               GeminiGenerationResult.Failure(
-                message = "Gemini HTTP ${resp.code}: ${extractGoogleErr(errBody)}",
+                message = readable,
                 httpCode = resp.code,
                 isQuotaExceeded = quota,
+                isModelUnavailable = unavailable,
               ),
             )
             return@suspendCancellableCoroutine
           }
           val body = resp.body
           if (body == null) {
-            cont.resume(GeminiGenerationResult.Failure("Empty streaming response."))
+            cont.resume(GeminiGenerationResult.Failure("Empty streaming response from Gemini."))
             return@suspendCancellableCoroutine
           }
           val fullText = StringBuilder()
@@ -371,12 +392,13 @@ class AiProviderClient(
               promptTokens = promptTokens,
               outputTokens = outputTokens,
               latencyMs = System.currentTimeMillis() - started,
+              modelUsed = normalizedModel,
             ),
           )
         }
       } catch (e: Exception) {
         if (cont.isActive) {
-          cont.resume(GeminiGenerationResult.Failure(e.message ?: "Streaming request failed."))
+          cont.resume(GeminiGenerationResult.Failure(GeminiApiClient.formatReadableNetworkError(e)))
         }
       }
     }
@@ -422,12 +444,14 @@ class AiProviderClient(
         call.execute().use { resp ->
           if (!resp.isSuccessful) {
             val errBody = resp.body?.string().orEmpty()
+            val unavailable = GeminiApiClient.shouldFallbackOnFailure(resp.code, errBody, resp.code == 429)
             val quota = resp.code == 429 || errBody.contains("rate", ignoreCase = true)
             cont.resume(
               GeminiGenerationResult.Failure(
-                message = "HTTP ${resp.code}: ${extractOpenAiErr(errBody)}",
+                message = "Provider HTTP ${resp.code}: ${extractOpenAiErr(errBody)}",
                 httpCode = resp.code,
                 isQuotaExceeded = quota,
+                isModelUnavailable = unavailable,
               ),
             )
             return@suspendCancellableCoroutine
@@ -468,45 +492,42 @@ class AiProviderClient(
               promptTokens = 0,
               outputTokens = 0,
               latencyMs = System.currentTimeMillis() - started,
+              modelUsed = modelId,
             ),
           )
         }
       } catch (e: Exception) {
         if (cont.isActive) {
-          cont.resume(GeminiGenerationResult.Failure(e.message ?: "Streaming request failed."))
+          cont.resume(GeminiGenerationResult.Failure(GeminiApiClient.formatReadableNetworkError(e)))
         }
       }
     }
 
-  private fun extractGoogleErr(body: String): String {
-    return try {
-      JSONObject(body).optJSONObject("error")?.optString("message", "").orEmpty().ifBlank { body.take(180) }
-    } catch (_: Exception) {
-      body.take(180)
-    }
-  }
-
   private fun extractOpenAiErr(body: String): String {
     return try {
-      JSONObject(body).optJSONObject("error")?.optString("message", "").orEmpty().ifBlank { body.take(180) }
+      JSONObject(body)
+        .optJSONObject("error")
+        ?.optString("message", "")
+        .orEmpty()
+        .ifBlank { "Request could not be completed." }
     } catch (_: Exception) {
-      body.take(180)
+      "Request could not be completed."
     }
   }
 
   companion object {
     fun rankCodingModels(models: List<DiscoveredAiModel>): List<DiscoveredAiModel> {
-      return models.sortedByDescending { m ->
-        val id = m.id.lowercase()
-        var score = 0
-        if (m.isFreeAccessible) score += 100
-        if (id.contains("2.5-flash")) score += 40
-        else if (id.contains("2.0-flash") || id.contains("flash")) score += 30
-        if (id.contains("coder") || id.contains("qwen") || id.contains("deepseek")) score += 25
-        if (id.contains("lite")) score -= 5
-        if (m.contextLength >= 100_000) score += 10
-        score
-      }
+      return models.sortedWith(
+        compareBy<DiscoveredAiModel> { !it.isFreeAccessible }
+          .thenBy { it.isPreview }
+          .thenByDescending { it.parsedVersion }
+          .thenByDescending {
+            val id = it.id.lowercase()
+            (if (id.contains("coder") || id.contains("qwen") || id.contains("deepseek")) 2 else 0) +
+              (if (it.contextLength >= 100_000) 1 else 0)
+          }
+          .thenBy { it.id },
+      )
     }
   }
 }
