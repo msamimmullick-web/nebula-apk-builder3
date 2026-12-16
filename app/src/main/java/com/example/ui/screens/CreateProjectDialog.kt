@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -58,7 +59,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,6 +88,12 @@ import com.example.ui.theme.LocalNebulaGlass
 import com.example.ui.theme.NeonGreen
 import com.example.viewmodel.AiProjectDraftState
 import com.example.viewmodel.SdkCatalogState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun CreateProjectDialog(
@@ -152,26 +161,40 @@ fun CreateProjectDialog(
   }
 
   // App Icon Upload & Generator State
+  val scope = rememberCoroutineScope()
   var rawIconBytes by remember { mutableStateOf<ByteArray?>(null) }
   var iconBgHex by remember { mutableStateOf("#0A0F1D") }
   var iconZoom by remember { mutableFloatStateOf(1.0f) }
+  var iconLoadError by remember { mutableStateOf<String?>(null) }
 
-  val generatedIcon =
-    remember(rawIconBytes, iconBgHex, iconZoom) {
-      rawIconBytes?.let { bytes ->
-        LauncherIconGenerator.generateFromPngBytes(
-          imageBytes = bytes,
-          backgroundColorHex = iconBgHex,
-          zoomFactor = iconZoom,
-        )
-      }
+  val generatedIcon by
+    produceState<GeneratedIconResources?>(initialValue = null, rawIconBytes, iconBgHex, iconZoom) {
+      value =
+        rawIconBytes?.let { bytes ->
+          withContext(Dispatchers.Default) {
+            LauncherIconGenerator.generateFromPngBytes(
+              imageBytes = bytes,
+              backgroundColorHex = iconBgHex,
+              zoomFactor = iconZoom,
+            )
+          }
+        }
     }
 
   val iconPicker =
-    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
       uri?.let { picked ->
-        context.contentResolver.openInputStream(picked)?.use { inp ->
-          rawIconBytes = inp.readBytes()
+        scope.launch {
+          val bytes =
+            withContext(Dispatchers.IO) {
+              runCatching { context.contentResolver.openInputStream(picked)?.use { it.readBytes() } }.getOrNull()
+            }
+          if (bytes != null && bytes.isNotEmpty()) {
+            iconLoadError = null
+            rawIconBytes = bytes
+          } else {
+            iconLoadError = "Could not read selected image."
+          }
         }
       }
     }
@@ -660,16 +683,21 @@ fun CreateProjectDialog(
                 )
               }
               OutlinedButton(
-                onClick = { iconPicker.launch(arrayOf("image/png", "image/jpeg", "image/webp")) },
+                onClick = {
+                  iconPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
                 modifier = Modifier.testTag("upload_project_icon_button"),
               ) {
                 Icon(Icons.Filled.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(if (rawIconBytes == null) "Upload PNG" else "Change")
+                Text(if (rawIconBytes == null) "Upload Image" else "Change")
               }
             }
+            iconLoadError?.let { err ->
+              Text(err, style = MaterialTheme.typography.labelSmall, color = glass.errorColor)
+            }
 
-            if (generatedIcon != null) {
+            generatedIcon?.let { iconPreview ->
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -677,7 +705,7 @@ fun CreateProjectDialog(
               ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                   Image(
-                    bitmap = generatedIcon.previewBitmap.asImageBitmap(),
+                    bitmap = iconPreview.previewBitmap.asImageBitmap(),
                     contentDescription = "Square launcher icon preview",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)),
@@ -686,7 +714,7 @@ fun CreateProjectDialog(
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                   Image(
-                    bitmap = generatedIcon.previewBitmap.asImageBitmap(),
+                    bitmap = iconPreview.previewBitmap.asImageBitmap(),
                     contentDescription = "Round launcher icon preview",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.size(56.dp).clip(CircleShape),

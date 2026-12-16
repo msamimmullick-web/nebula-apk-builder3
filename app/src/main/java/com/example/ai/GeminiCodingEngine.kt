@@ -113,7 +113,7 @@ class GeminiCodingEngine(
         IllegalStateException("No coding-capable model is available. Connect or refresh your API key in AI Setup."),
       )
     }
-    val contextDump = buildProjectContext(project, activeFilePath, maxChars = 26000)
+    val contextDump = buildProjectContext(project, activeFilePath, maxChars = 14000)
     val systemPrompt = buildCodingSystemPrompt(project, action)
     val userPrompt = buildCodingUserPrompt(action, activeFilePath, userInstruction, project, contextDump)
 
@@ -129,6 +129,7 @@ class GeminiCodingEngine(
           systemInstruction = systemPrompt,
           userPrompt = userPrompt,
           customOpenAiBaseUrl = customBaseUrl,
+          jsonMode = true,
           onChunk = { chunk ->
             accumulated.append(chunk)
             val full = accumulated.toString()
@@ -328,6 +329,7 @@ class GeminiCodingEngine(
             systemInstruction = systemPrompt,
             userPrompt = userPrompt,
             customOpenAiBaseUrl = customBaseUrl,
+            jsonMode = true,
             onChunk = {},
           )
       ) {
@@ -441,6 +443,7 @@ class GeminiCodingEngine(
             systemInstruction = systemPrompt,
             userPrompt = userPrompt,
             customOpenAiBaseUrl = customBaseUrl,
+            jsonMode = true,
             onChunk = {},
           )
       ) {
@@ -546,29 +549,33 @@ class GeminiCodingEngine(
     }
   }
 
-  private fun buildCodingSystemPrompt(project: AndroidProject, action: AiCodingAction): String =
-    """
-    You are an expert Android Studio IDE coding engine targeting ${project.programmingLanguage.label} + Android XML + Gradle.
+  private fun buildCodingSystemPrompt(project: AndroidProject, action: AiCodingAction): String {
+    val grounding = buildProjectGroundingSummary(project)
+    return """
+    You are a Senior Android Studio IDE coding engine targeting ${project.programmingLanguage.label} + Android XML + Gradle.
     Task: ${action.label} (${action.description}).
-    CRITICAL RULES:
-    1. Inspect existing project files, package '${project.packageName}', compileSdk ${project.compileSdk}, targetSdk ${project.targetSdk}, and minSdk ${project.minSdk}.
-    2. Never leave placeholders, stub TODOs, broken imports, or undefined XML resource references.
-    3. Preserve existing working functionality unless fixing a defect.
-    4. Respond ONLY with a valid JSON object matching this schema:
+    $grounding
+    CRITICAL CODE ACCURACY RULES:
+    1. Strictly match the project's language (${project.programmingLanguage.label}), package '${project.packageName}', compileSdk=${project.compileSdk}, targetSdk=${project.targetSdk}, minSdk=${project.minSdk}. NEVER write Kotlin syntax in .java files or Java syntax in .kt files.
+    2. ONLY import libraries already declared in app/build.gradle (listed above). Notice whether base Activities extend android.app.Activity vs AppCompatActivity — do NOT import AppCompatActivity, RecyclerView, ConstraintLayout, Material, or Retrofit unless declared in app/build.gradle OR you also add the dependency to app/build.gradle.
+    3. Every R.layout.* and R.id.* referenced in Java/Kotlin MUST exist in res/layout/*.xml, and every Activity MUST be registered in AndroidManifest.xml.
+    4. NEVER emit placeholders, ellipses, "// ... existing code ...", or TODO stubs. Output complete, compilable file content for every modified/new file.
+    5. Be fast and concise: modify only the exact files needed. If purely explaining/reviewing, return "changes": [].
+    6. Respond ONLY with a valid JSON object matching this exact schema:
     {
-      "explanation": "Clear concise explanation of analysis or proposed changes.",
+      "explanation": "Short clear summary of changes.",
       "changes": [
         {
           "path": "relative/path/from/project/root",
           "action": "create_or_update",
-          "summary": "1-line summary of change",
-          "content": "Complete updated file content"
+          "summary": "1-line summary",
+          "content": "Complete valid file content"
         }
       ]
     }
-    To delete an obsolete file, set "action": "delete" and "content": "".
-    If purely informational (Explain / Analyze), return "changes": [].
+    To delete a file, set "action": "delete" and "content": "".
     """.trimIndent()
+  }
 
   private fun buildCodingUserPrompt(
     action: AiCodingAction,
@@ -582,7 +589,7 @@ class GeminiCodingEngine(
     Active File: ${activeFilePath ?: "None"}
     User Request: $userInstruction
 
-    === CURRENT PROJECT FILES (${project.name}, lang=${project.programmingLanguage.label}, mode=${project.mode.name}) ===
+    === RELEVANT PROJECT FILES (${project.name}, lang=${project.programmingLanguage.label}) ===
     $contextDump
     """.trimIndent()
 
@@ -683,6 +690,41 @@ class GeminiCodingEngine(
     return rawText to emptyList()
   }
 
+  private fun buildProjectGroundingSummary(project: AndroidProject): String {
+    val appGradle =
+      project.files.firstOrNull {
+        it.relativePath == "app/build.gradle" || it.relativePath == "app/build.gradle.kts"
+      }?.content.orEmpty()
+    val deps =
+      Regex("""(?:implementation|api|compileOnly)\s*\(?['"]([^'"]+)['"]\)?""")
+        .findAll(appGradle)
+        .map { it.groupValues[1] }
+        .distinct()
+        .toList()
+    val layouts =
+      project.files
+        .filter { it.relativePath.contains("res/layout/") && it.relativePath.endsWith(".xml") }
+        .map { it.relativePath.substringAfterLast('/') }
+    val xmlIds =
+      project.files
+        .filter { it.relativePath.contains("res/layout/") && it.relativePath.endsWith(".xml") }
+        .flatMap { f ->
+          Regex("""android:id="@\+id/([A-Za-z0-9_]+)"""")
+            .findAll(f.content)
+            .map { it.groupValues[1] }
+            .toList()
+        }
+        .distinct()
+        .take(24)
+    return buildString {
+      appendLine("=== PROJECT GROUNDING ===")
+      appendLine("Package: ${project.packageName} | Language: ${project.programmingLanguage.label}")
+      appendLine("Gradle Dependencies: ${if (deps.isEmpty()) "None (Pure Android Framework SDK only)" else deps.joinToString()}")
+      if (layouts.isNotEmpty()) appendLine("Layout XMLs: ${layouts.joinToString()}")
+      if (xmlIds.isNotEmpty()) appendLine("Declared View IDs: ${xmlIds.joinToString()}")
+    }
+  }
+
   private fun buildProjectContext(
     project: AndroidProject,
     activeFilePath: String?,
@@ -693,17 +735,25 @@ class GeminiCodingEngine(
         .filterNot { it.isBinary }
         .sortedByDescending {
           when {
-            it.relativePath == activeFilePath -> 3
-            it.relativePath.endsWith(".kt") || it.relativePath.endsWith(".java") -> 2
-            it.relativePath.endsWith("AndroidManifest.xml") || it.relativePath.contains(".gradle") -> 1
+            it.relativePath == activeFilePath -> 5
+            it.relativePath == "app/build.gradle" || it.relativePath == "app/build.gradle.kts" -> 4
+            it.relativePath.endsWith("AndroidManifest.xml") -> 3
+            it.relativePath.contains("res/layout/") -> 2
+            it.relativePath.endsWith(".kt") || it.relativePath.endsWith(".java") -> 1
             else -> 0
           }
         }
     val sb = StringBuilder()
     for (file in orderedFiles) {
-      val block = "\n--- FILE: ${file.relativePath} ---\n${file.content}\n"
+      val contentSlice =
+        if (file.content.length > 7_500 && file.relativePath != activeFilePath) {
+          file.content.take(5_000) + "\n/* ... truncated (${file.content.length} chars) ... */\n"
+        } else {
+          file.content
+        }
+      val block = "\n--- FILE: ${file.relativePath} ---\n$contentSlice\n"
       if (sb.length + block.length > maxChars) {
-        sb.append("\n--- TRUNCATED REMAINING FILES (${orderedFiles.size} total) ---\n")
+        sb.append("\n--- REMAINING FILES OMITTED (${orderedFiles.size} total; edit target files accurately) ---\n")
         break
       }
       sb.append(block)

@@ -77,11 +77,29 @@ object AiCodeValidator {
             )
           }
         }
+        val lowerContent = ch.proposedContent.lowercase()
+        if (lowerContent.contains("... existing code") ||
+          lowerContent.contains("// ... rest") ||
+          lowerContent.contains("/* ... */")
+        ) {
+          errors.add("$cleanPath contains truncated placeholder comments instead of full valid code.")
+        }
+        if (newFile.language == FileLanguage.JAVA &&
+          Regex("""^\s*(?:override\s+fun|fun\s+\w+\s*\(|val\s+\w+\s*=|object\s+\w+)""", RegexOption.MULTILINE)
+            .containsMatchIn(ch.proposedContent)
+        ) {
+          errors.add("$cleanPath is a .java file but contains Kotlin syntax.")
+        }
       }
     }
 
-    // Check R.layout.<name> references in modified source files against XML layouts
+    // Check R.layout.<name> references and undeclared external library imports against Gradle config
     val virtualProject = project.copy(files = mergedMap.values.toList())
+    val gradleText =
+      virtualProject.files
+        .firstOrNull { it.relativePath == "app/build.gradle" || it.relativePath == "app/build.gradle.kts" }
+        ?.content
+        .orEmpty()
     val layoutNames =
       virtualProject.files
         .filter { it.relativePath.contains("res/layout/") && it.relativePath.endsWith(".xml") }
@@ -95,6 +113,15 @@ object AiCodeValidator {
         if (refName !in layoutNames) {
           warnings.add("${ch.relativePath}: references R.layout.$refName which was not found in res/layout/")
         }
+      }
+      if (ch.proposedContent.contains("androidx.appcompat.") && !gradleText.contains("appcompat")) {
+        warnings.add("${ch.relativePath}: uses androidx.appcompat without appcompat dependency in app/build.gradle.")
+      }
+      if (ch.proposedContent.contains("com.google.android.material.") && !gradleText.contains("material")) {
+        warnings.add("${ch.relativePath}: uses Material components without material dependency in app/build.gradle.")
+      }
+      if (ch.proposedContent.contains("androidx.recyclerview.") && !gradleText.contains("recyclerview")) {
+        warnings.add("${ch.relativePath}: uses RecyclerView without recyclerview dependency in app/build.gradle.")
       }
     }
 

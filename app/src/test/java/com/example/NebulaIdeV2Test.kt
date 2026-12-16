@@ -743,4 +743,80 @@ class NebulaIdeV2Test {
         server.stop(0)
       }
     }
+
+  @Test
+  fun `model ranker prefers fast flash model over heavy pro within same version and validator catches truncated or broken AI code`() {
+    val models =
+      listOf(
+        com.example.ai.DiscoveredGeminiModel(
+          id = "gemini-2.5-pro",
+          fullName = "models/gemini-2.5-pro",
+          displayName = "Gemini 2.5 Pro",
+          description = "",
+          version = "2.5",
+          supportedGenerationMethods = listOf("generateContent"),
+          inputTokenLimit = 1_000_000,
+          outputTokenLimit = 65_536,
+          supportsContentGeneration = true,
+          isGeminiFamily = true,
+          tierStatus = com.example.ai.ModelTierStatus.UNVERIFIED,
+          isPreview = false,
+          parsedVersion = com.example.ai.GeminiApiClient.parseModelVersion("gemini-2.5-pro"),
+        ),
+        com.example.ai.DiscoveredGeminiModel(
+          id = "gemini-2.5-flash",
+          fullName = "models/gemini-2.5-flash",
+          displayName = "Gemini 2.5 Flash",
+          description = "",
+          version = "2.5",
+          supportedGenerationMethods = listOf("generateContent"),
+          inputTokenLimit = 1_000_000,
+          outputTokenLimit = 65_536,
+          supportsContentGeneration = true,
+          isGeminiFamily = true,
+          tierStatus = com.example.ai.ModelTierStatus.FREE_TIER_ELIGIBLE,
+          isPreview = false,
+          parsedVersion = com.example.ai.GeminiApiClient.parseModelVersion("gemini-2.5-flash"),
+        ),
+      )
+    val ranked = com.example.ai.GeminiApiClient.filterAndRankTextChatModels(models)
+    assertEquals("gemini-2.5-flash", ranked.first().id)
+
+    val project =
+      com.example.project.AndroidProject(
+        id = "ai-val-test",
+        name = "Demo",
+        packageName = "com.demo.valtest",
+        mode = ProjectMode.FULL_PROJECT,
+        files =
+          ProjectScaffolder.createProjectFiles(
+            ProjectCreationConfig(
+              name = "Demo",
+              packageName = "com.demo.valtest",
+              applicationId = "com.demo.valtest",
+              language = ProgrammingLanguage.JAVA,
+            ),
+          ),
+      )
+
+    val badReport =
+      AiCodeValidator.validateProposedChanges(
+        project = project,
+        changes =
+          listOf(
+            ProposedFileChange(
+              relativePath = "app/src/main/java/com/demo/valtest/MainActivity.java",
+              originalContent = null,
+              proposedContent =
+                "package com.demo.valtest;\nimport androidx.appcompat.app.AppCompatActivity;\nfun broken() {}\n// ... existing code ...\n",
+              summary = "Broken AI output",
+              kind = ChangeKind.MODIFIED,
+            ),
+          ),
+      )
+    assertFalse(badReport.isReadyToApply)
+    assertTrue(badReport.errors.any { it.contains("truncated placeholder") })
+    assertTrue(badReport.errors.any { it.contains("Kotlin syntax") })
+    assertTrue(badReport.warnings.any { it.contains("androidx.appcompat") })
+  }
 }

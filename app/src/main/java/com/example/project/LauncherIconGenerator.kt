@@ -38,12 +38,25 @@ object LauncherIconGenerator {
     zoomFactor: Float = 1.0f,
     isAutoManaged: Boolean = false,
   ): GeneratedIconResources? {
-    val decoded = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size) ?: return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+    var sampleSize = 1
+    val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+    if (maxDim > 1024) {
+      while (maxDim / (sampleSize * 2) >= 512) {
+        sampleSize *= 2
+      }
+    }
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val decoded = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, decodeOpts) ?: return null
     val bgColor = runCatching { Color.parseColor(backgroundColorHex) }.getOrDefault(Color.parseColor("#0A0F1D"))
     val clampedZoom = zoomFactor.coerceIn(0.6f, 2.0f)
 
     // 1. Center-crop source to square
     val squareSource = centerCropSquare(decoded, clampedZoom)
+    if (decoded !== squareSource) {
+      decoded.recycle()
+    }
     val files = mutableListOf<ProjectFile>()
 
     // 2. Adaptive foreground PNG (432x432 with safe-zone inset so edges aren't clipped by OEM masks)

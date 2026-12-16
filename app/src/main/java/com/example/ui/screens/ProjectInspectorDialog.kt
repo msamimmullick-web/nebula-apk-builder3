@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
@@ -50,7 +51,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +75,12 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalNebulaGlass
 import com.example.ui.theme.NeonGreen
 import com.example.viewmodel.ProjectInsightsState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ProjectInspectorDialog(
@@ -97,14 +106,34 @@ fun ProjectInspectorDialog(
   var newSnippetTitle by remember { mutableStateOf("") }
   var newSnippetCode by remember { mutableStateOf("") }
 
+  val scope = rememberCoroutineScope()
   var uploadedIconBytes by remember { mutableStateOf<ByteArray?>(null) }
-  val generatedPreview =
-    remember(uploadedIconBytes) {
-      uploadedIconBytes?.let { LauncherIconGenerator.generateFromPngBytes(it) }
+  var iconLoadError by remember { mutableStateOf<String?>(null) }
+  val generatedPreview by
+    produceState<GeneratedIconResources?>(initialValue = null, uploadedIconBytes) {
+      value =
+        uploadedIconBytes?.let { bytes ->
+          withContext(Dispatchers.Default) {
+            LauncherIconGenerator.generateFromPngBytes(bytes)
+          }
+        }
     }
   val iconPicker =
-    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-      uri?.let { context.contentResolver.openInputStream(it)?.use { s -> uploadedIconBytes = s.readBytes() } }
+    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+      uri?.let { picked ->
+        scope.launch {
+          val bytes =
+            withContext(Dispatchers.IO) {
+              runCatching { context.contentResolver.openInputStream(picked)?.use { it.readBytes() } }.getOrNull()
+            }
+          if (bytes != null && bytes.isNotEmpty()) {
+            iconLoadError = null
+            uploadedIconBytes = bytes
+          } else {
+            iconLoadError = "Could not read selected image."
+          }
+        }
+      }
     }
 
   val tabTitles = listOf("Health & Lint", "SDK & Folder", "Search & Symbols", "Deps & Perms", "Snippets", "App Icon")
@@ -529,10 +558,17 @@ fun ProjectInspectorDialog(
                 style = MaterialTheme.typography.bodyMedium,
                 color = glass.textSecondary,
               )
-              OutlinedButton(onClick = { iconPicker.launch(arrayOf("image/png", "image/jpeg", "image/webp")) }) {
+              OutlinedButton(
+                onClick = {
+                  iconPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
+              ) {
                 Icon(Icons.Filled.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Select PNG Image")
+                Text("Select Image")
+              }
+              iconLoadError?.let { err ->
+                Text(err, style = MaterialTheme.typography.labelSmall, color = glass.errorColor)
               }
               generatedPreview?.let { res ->
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {

@@ -41,9 +41,10 @@ sealed class GeminiGenerationResult {
 class GeminiApiClient(
   private val httpClient: OkHttpClient =
     OkHttpClient.Builder()
-      .connectTimeout(25, TimeUnit.SECONDS)
-      .readTimeout(90, TimeUnit.SECONDS)
-      .writeTimeout(30, TimeUnit.SECONDS)
+      .connectTimeout(12, TimeUnit.SECONDS)
+      .readTimeout(45, TimeUnit.SECONDS)
+      .writeTimeout(20, TimeUnit.SECONDS)
+      .callTimeout(75, TimeUnit.SECONDS)
       .build(),
   private val baseUrl: String = OFFICIAL_BASE_URL,
 ) {
@@ -333,6 +334,15 @@ class GeminiApiClient(
           compareBy<DiscoveredGeminiModel> { it.isPreview } // stable (false) before preview (true)
             .thenByDescending { it.parsedVersion } // newest major.minor.patch first
             .thenByDescending { it.isGeminiFamily }
+            .thenByDescending {
+              val lower = it.id.lowercase()
+              when {
+                lower.contains("flash") && !lower.contains("lite") && !lower.contains("thinking") -> 3
+                lower.contains("flash") -> 2
+                !lower.contains("pro") -> 1
+                else -> 0
+              }
+            }
             .thenByDescending { it.outputTokenLimit }
             .thenByDescending { it.inputTokenLimit }
             .thenBy { it.id },

@@ -714,7 +714,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           } else if (tab.content == newContent) {
             tab
           } else {
-            val maxUndo = if (newContent.length > 60_000 || tab.content.length > 60_000) 15 else 50
+            val maxUndo = if (newContent.length > 40_000 || tab.content.length > 40_000) 10 else 50
             val nextUndo =
               if (recordUndo) (tab.undoStack + tab.content).takeLast(maxUndo) else tab.undoStack
             tab.copy(
@@ -738,7 +738,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     diagnosticsJob?.cancel()
     diagnosticsJob =
       viewModelScope.launch(Dispatchers.Default) {
-        delay(280L)
+        delay(420L)
         val diags = ProjectScaffolder.analyzeFile(fileTemplate.copy(content = newContent))
         _uiState.update { state ->
           state.copy(
@@ -1840,6 +1840,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
 
         speakIfVoiceEnabled("Generating code for ${action.label}")
 
+        var lastUiFlushMs = 0L
         val res =
           geminiEngine.runStreamingCodingTask(
             provider = provider,
@@ -1863,17 +1864,21 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               }
             },
             onStreamChunk = { partial, detectedFile ->
-              _uiState.update { s ->
-                s.copy(
-                  aiState =
-                    s.aiState.copy(
-                      streamingBuffer = partial,
-                      streamingFilePath = detectedFile ?: s.aiState.streamingFilePath,
-                      streamingStageLabel =
-                        if (detectedFile != null) "Writing $detectedFile..."
-                        else s.aiState.streamingStageLabel,
-                    ),
-                )
+              val now = System.currentTimeMillis()
+              if (now - lastUiFlushMs >= 90L || (detectedFile != null && detectedFile != _uiState.value.aiState.streamingFilePath)) {
+                lastUiFlushMs = now
+                _uiState.update { s ->
+                  s.copy(
+                    aiState =
+                      s.aiState.copy(
+                        streamingBuffer = partial,
+                        streamingFilePath = detectedFile ?: s.aiState.streamingFilePath,
+                        streamingStageLabel =
+                          if (detectedFile != null) "Writing $detectedFile..."
+                          else s.aiState.streamingStageLabel,
+                      ),
+                  )
+                }
               }
             },
           )

@@ -110,7 +110,7 @@ class SyntaxHighlightVisualTransformation(
   }
 
   companion object {
-    const val MAX_FULL_HIGHLIGHT_CHARS = 28_000
+    const val MAX_FULL_HIGHLIGHT_CHARS = 14_000
 
     private val REGEX_COMMENT_HASH = Regex("""(#.*$)""", RegexOption.MULTILINE)
     private val REGEX_NUMBER = Regex("""\b\d+(\.\d+)?[fFlL]?\b""")

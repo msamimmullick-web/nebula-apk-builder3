@@ -43,9 +43,10 @@ data class AiAutoDiscoveryResult(
 class AiProviderClient(
   private val httpClient: OkHttpClient =
     OkHttpClient.Builder()
-      .connectTimeout(25, TimeUnit.SECONDS)
-      .readTimeout(120, TimeUnit.SECONDS)
-      .writeTimeout(30, TimeUnit.SECONDS)
+      .connectTimeout(12, TimeUnit.SECONDS)
+      .readTimeout(45, TimeUnit.SECONDS)
+      .writeTimeout(20, TimeUnit.SECONDS)
+      .callTimeout(75, TimeUnit.SECONDS)
       .build(),
   private val geminiBaseUrl: String = GeminiApiClient.OFFICIAL_BASE_URL,
   private val openRouterBaseUrl: String = "https://openrouter.ai/api/v1",
@@ -265,12 +266,21 @@ class AiProviderClient(
     systemInstruction: String,
     userPrompt: String,
     customOpenAiBaseUrl: String = "https://api.openai.com/v1",
+    jsonMode: Boolean = false,
     onChunk: (String) -> Unit,
   ): GeminiGenerationResult =
     withContext(Dispatchers.IO) {
       when (provider) {
-        AiProviderKind.GOOGLE_GEMINI ->
-          streamGeminiSse(apiKey, modelId, systemInstruction, userPrompt, onChunk)
+        AiProviderKind.GOOGLE_GEMINI -> {
+          val first = streamGeminiSse(apiKey, modelId, systemInstruction, userPrompt, jsonMode = jsonMode, onChunk = onChunk)
+          if (jsonMode && first is GeminiGenerationResult.Failure && first.httpCode == 400 &&
+            first.message.contains("responseMimeType", ignoreCase = true)
+          ) {
+            streamGeminiSse(apiKey, modelId, systemInstruction, userPrompt, jsonMode = false, onChunk = onChunk)
+          } else {
+            first
+          }
+        }
         AiProviderKind.OPENROUTER ->
           streamOpenAiSse(openRouterBaseUrl, apiKey, modelId, systemInstruction, userPrompt, onChunk)
         AiProviderKind.OPENAI_COMPATIBLE ->
@@ -283,6 +293,7 @@ class AiProviderClient(
     modelId: String,
     systemInstruction: String,
     userPrompt: String,
+    jsonMode: Boolean = false,
     onChunk: (String) -> Unit,
   ): GeminiGenerationResult =
     suspendCancellableCoroutine { cont ->
@@ -310,8 +321,11 @@ class AiProviderClient(
           put(
             "generationConfig",
             JSONObject().apply {
-              put("temperature", 0.2)
+              put("temperature", 0.15)
               put("maxOutputTokens", 8192)
+              if (jsonMode) {
+                put("responseMimeType", "application/json")
+              }
             },
           )
         }

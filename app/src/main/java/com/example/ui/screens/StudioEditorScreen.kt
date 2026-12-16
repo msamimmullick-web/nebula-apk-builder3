@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -70,10 +71,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -104,6 +109,7 @@ import com.example.ui.theme.SpaceGroteskFontFamily
 import com.example.viewmodel.IdeUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -149,14 +155,23 @@ fun StudioEditorScreen(
   var inspectorInitialTab by remember { mutableIntStateOf(0) }
   var showCodeFoldingOutline by remember { mutableStateOf(false) }
 
+  val scope = rememberCoroutineScope()
   var tfv by remember(activeTab?.relativePath) {
     val content = activeTab?.content.orEmpty()
-    mutableStateOf(TextFieldValue(content, TextRange(content.length)))
+    mutableStateOf(TextFieldValue(content, TextRange(0)))
   }
+  // Track the exact text this composable last dispatched to ViewModel so delayed echo updates never wipe keystrokes
+  var lastDispatchedText by remember(activeTab?.relativePath) {
+    mutableStateOf(activeTab?.content.orEmpty())
+  }
+  val latestTfv by rememberUpdatedState(tfv)
+  val latestTab by rememberUpdatedState(activeTab)
+  val latestOnUpdateCode by rememberUpdatedState(onUpdateCode)
 
   LaunchedEffect(activeTab?.relativePath, activeTab?.content) {
     val externalContent = activeTab?.content ?: return@LaunchedEffect
-    if (tfv.text != externalContent) {
+    if (externalContent != tfv.text && externalContent != lastDispatchedText) {
+      lastDispatchedText = externalContent
       val safeSel = tfv.selection.start.coerceAtMost(externalContent.length)
       tfv = TextFieldValue(externalContent, TextRange(safeSel))
     }
@@ -164,24 +179,29 @@ fun StudioEditorScreen(
 
   LaunchedEffect(activeTab?.relativePath, tfv.text) {
     val tab = activeTab ?: return@LaunchedEffect
-    if (tfv.text != tab.content) {
-      delay(200L)
-      onUpdateCode(tfv.text)
+    if (tfv.text != tab.content && tfv.text != lastDispatchedText) {
+      delay(300L)
+      val toDispatch = tfv.text
+      lastDispatchedText = toDispatch
+      latestOnUpdateCode(toDispatch)
     }
   }
 
   DisposableEffect(activeTab?.relativePath) {
     onDispose {
-      val tab = activeTab
-      if (tab != null && tfv.text != tab.content) {
-        onUpdateCode(tfv.text)
+      val tab = latestTab
+      val currentText = latestTfv.text
+      if (tab != null && currentText != tab.content && currentText != lastDispatchedText) {
+        lastDispatchedText = currentText
+        latestOnUpdateCode(currentText)
       }
     }
   }
 
   fun flushPendingEdit() {
     val tab = activeTab
-    if (tab != null && tfv.text != tab.content) {
+    if (tab != null && tfv.text != tab.content && tfv.text != lastDispatchedText) {
+      lastDispatchedText = tfv.text
       onUpdateCode(tfv.text)
     }
   }
@@ -189,20 +209,24 @@ fun StudioEditorScreen(
   val assetPicker =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
       uri?.let { picked ->
-        val rawName =
-          picked.lastPathSegment?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            ?: "asset_${System.currentTimeMillis()}.bin"
-        val cleanName = rawName.lowercase()
-        val destPath =
-          when {
-            cleanName.endsWith(".png") || cleanName.endsWith(".jpg") || cleanName.endsWith(".webp") ->
-              "app/src/main/res/drawable/$cleanName"
-            cleanName.endsWith(".ttf") || cleanName.endsWith(".otf") ->
-              "app/src/main/res/font/$cleanName"
-            else -> "app/src/main/assets/$rawName"
-          }
-        context.contentResolver.openInputStream(picked)?.use { inp ->
-          onImportBinaryAsset(destPath, inp.readBytes())
+        scope.launch {
+          val importedBytes =
+            withContext(Dispatchers.IO) {
+              runCatching { context.contentResolver.openInputStream(picked)?.use { it.readBytes() } }.getOrNull()
+            } ?: return@launch
+          val rawName =
+            picked.lastPathSegment?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._-]"), "_")
+              ?: "asset_${System.currentTimeMillis()}.bin"
+          val cleanName = rawName.lowercase()
+          val destPath =
+            when {
+              cleanName.endsWith(".png") || cleanName.endsWith(".jpg") || cleanName.endsWith(".webp") ->
+                "app/src/main/res/drawable/$cleanName"
+              cleanName.endsWith(".ttf") || cleanName.endsWith(".otf") ->
+                "app/src/main/res/font/$cleanName"
+              else -> "app/src/main/assets/$rawName"
+            }
+          onImportBinaryAsset(destPath, importedBytes)
         }
       }
     }
@@ -450,15 +474,24 @@ fun StudioEditorScreen(
                 color = if (isSelected) glass.textPrimary else glass.textSecondary,
               )
               if (uiState.openTabs.size > 1) {
-                Icon(
-                  Icons.Filled.Close,
-                  contentDescription = "Close tab",
-                  tint = glass.textMuted,
-                  modifier = Modifier.size(16.dp).clickable {
-                    flushPendingEdit()
-                    onCloseTab(tab.relativePath)
-                  },
-                )
+                Box(
+                  modifier =
+                    Modifier
+                      .size(26.dp)
+                      .clip(CircleShape)
+                      .clickable {
+                        flushPendingEdit()
+                        onCloseTab(tab.relativePath)
+                      },
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Close tab",
+                    tint = glass.textMuted,
+                    modifier = Modifier.size(16.dp),
+                  )
+                }
               }
             }
           }
@@ -508,7 +541,11 @@ fun StudioEditorScreen(
 
             var bracketMatch by remember { mutableStateOf<BracketMatchInfo?>(null) }
             LaunchedEffect(tfv.text, tfv.selection.start) {
-              if (tfv.text.length > 4_000) delay(120L)
+              if (tfv.text.length > 60_000) {
+                bracketMatch = null
+                return@LaunchedEffect
+              }
+              if (tfv.text.length > 4_000) delay(150L)
               bracketMatch =
                 withContext(Dispatchers.Default) {
                   CodeEditorHelpers.findMatchingBracket(tfv.text, tfv.selection.start)
@@ -518,7 +555,7 @@ fun StudioEditorScreen(
             var foldableRegions by remember { mutableStateOf(emptyList<com.example.ui.editor.FoldableRegion>()) }
             LaunchedEffect(tfv.text, showCodeFoldingOutline) {
               foldableRegions =
-                if (!showCodeFoldingOutline) emptyList()
+                if (!showCodeFoldingOutline || tfv.text.length > 150_000) emptyList()
                 else withContext(Dispatchers.Default) { CodeEditorHelpers.findFoldableRegions(tfv.text) }
             }
 
@@ -796,12 +833,17 @@ private fun CodeCanvasEditor(
     }
   }
   val transformation = remember(language, palette) { SyntaxHighlightVisualTransformation(language, palette) }
+  val focusRequester = remember { FocusRequester() }
+  val tapInteraction = remember { MutableInteractionSource() }
 
   Row(
     modifier =
       Modifier
         .fillMaxSize()
         .background(glass.canvasBg.copy(alpha = 0.65f))
+        .clickable(interactionSource = tapInteraction, indication = null) {
+          focusRequester.requestFocus()
+        }
         .verticalScroll(verticalScroll)
         .padding(vertical = 8.dp),
   ) {
@@ -822,12 +864,15 @@ private fun CodeCanvasEditor(
     val fieldModifier =
       Modifier
         .weight(1f)
+        .fillMaxWidth()
+        .focusRequester(focusRequester)
         .then(if (!prefs.wordWrapEnabled) Modifier.horizontalScroll(horizontalScroll) else Modifier)
         .padding(end = 12.dp)
         .testTag("code_editor_textfield")
 
     BasicTextField(
       value = value,
+      minLines = 24,
       onValueChange = { updated ->
         if (prefs.autoIndentEnabled && updated.text.length == value.text.length + 1) {
           val cursor = updated.selection.start
