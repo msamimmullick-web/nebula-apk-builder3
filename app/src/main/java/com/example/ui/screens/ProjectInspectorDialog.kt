@@ -21,13 +21,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -54,12 +60,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.db.CodeSnippetEntity
 import com.example.project.AndroidProject
 import com.example.project.DiagnosticSeverity
 import com.example.project.GeneratedIconResources
 import com.example.project.LauncherIconGenerator
+import com.example.project.SdkCatalogRepository
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalNebulaGlass
 import com.example.ui.theme.NeonGreen
@@ -76,10 +84,15 @@ fun ProjectInspectorDialog(
   onSaveCustomSnippet: (title: String, language: String, category: String, code: String) -> Unit,
   onApplyIconToProject: (GeneratedIconResources) -> Unit,
   onDismiss: () -> Unit,
+  initialTab: Int = 0,
+  workspaceFolderLabel: String = "",
+  onUpdateProjectSdks: (Int, Int, Int) -> Unit = { _, _, _ -> },
+  onSyncStorage: () -> Unit = {},
+  onPickWorkspaceFolder: () -> Unit = {},
 ) {
   val glass = LocalNebulaGlass.current
   val context = LocalContext.current
-  var selectedTab by remember { mutableIntStateOf(0) }
+  var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 5)) }
   var searchQuery by remember { mutableStateOf(insights.projectSearchQuery) }
   var newSnippetTitle by remember { mutableStateOf("") }
   var newSnippetCode by remember { mutableStateOf("") }
@@ -94,7 +107,7 @@ fun ProjectInspectorDialog(
       uri?.let { context.contentResolver.openInputStream(it)?.use { s -> uploadedIconBytes = s.readBytes() } }
     }
 
-  val tabTitles = listOf("Health & Lint", "Search & Symbols", "Deps & Perms", "Snippets", "App Icon")
+  val tabTitles = listOf("Health & Lint", "SDK & Folder", "Search & Symbols", "Deps & Perms", "Snippets", "App Icon")
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -205,6 +218,122 @@ fun ProjectInspectorDialog(
           }
 
           1 -> {
+            // SDK Customization (Compile / Target / Min SDK) & Phone Storage Sync
+            var minText by remember(project?.id, project?.minSdk) { mutableStateOf((project?.minSdk ?: 24).toString()) }
+            var compileText by remember(project?.id, project?.compileSdk) { mutableStateOf((project?.compileSdk ?: 36).toString()) }
+            var targetText by remember(project?.id, project?.targetSdk) { mutableStateOf((project?.targetSdk ?: 36).toString()) }
+            val minVal = minText.toIntOrNull() ?: (project?.minSdk ?: 24)
+            val compileVal = compileText.toIntOrNull() ?: (project?.compileSdk ?: 36)
+            val targetVal = targetText.toIntOrNull() ?: (project?.targetSdk ?: 36)
+            val sdkNotes = SdkCatalogRepository.validateSdkCombination(minVal, compileVal, targetVal)
+            val hasSdkError = sdkNotes.any { it.isError }
+
+            Column(
+              modifier = Modifier.verticalScroll(rememberScrollState()),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Text("Custom Compile / Target / Min SDK", style = MaterialTheme.typography.titleMedium, color = glass.secondaryNeon)
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                OutlinedButton(onClick = { compileText = (compileVal - 1).coerceAtLeast(21).toString() }) {
+                  Icon(Icons.Filled.Remove, contentDescription = "Decrease Compile SDK", modifier = Modifier.size(16.dp))
+                }
+                OutlinedTextField(
+                  value = compileText,
+                  onValueChange = { compileText = it.filter { c -> c.isDigit() } },
+                  label = { Text("Compile SDK") },
+                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                  singleLine = true,
+                  modifier = Modifier.weight(1f).testTag("inspector_compile_sdk_input"),
+                )
+                OutlinedButton(onClick = { compileText = (compileVal + 1).coerceAtMost(45).toString() }) {
+                  Icon(Icons.Filled.Add, contentDescription = "Increase Compile SDK", modifier = Modifier.size(16.dp))
+                }
+              }
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                  value = minText,
+                  onValueChange = { minText = it.filter { c -> c.isDigit() } },
+                  label = { Text("Min SDK") },
+                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                  singleLine = true,
+                  modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                  value = targetText,
+                  onValueChange = { targetText = it.filter { c -> c.isDigit() } },
+                  label = { Text("Target SDK") },
+                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                  singleLine = true,
+                  modifier = Modifier.weight(1f),
+                )
+              }
+              sdkNotes.forEach { n ->
+                Text(
+                  n.message,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = if (n.isError) glass.errorColor else glass.warningColor,
+                )
+              }
+              Button(
+                onClick = {
+                  onUpdateProjectSdks(minVal, compileVal, targetVal)
+                  onDismiss()
+                },
+                enabled = project != null && !hasSdkError,
+                modifier = Modifier.fillMaxWidth().testTag("apply_project_sdks_button"),
+              ) {
+                Text("Apply SDKs to Gradle Config")
+              }
+
+              Surface(
+                color = glass.cardBg.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = glass.primaryNeon, modifier = Modifier.size(16.dp))
+                    Text("Dedicated Phone Storage Folder", style = MaterialTheme.typography.labelMedium, color = glass.textPrimary)
+                  }
+                  Text(
+                    project?.projectLocation?.ifBlank { "NebulaProjects/${project.folderName}" } ?: "No open project",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = glass.secondaryNeon,
+                  )
+                  if (workspaceFolderLabel.isNotBlank()) {
+                    Text(
+                      "Linked Phone Folder: $workspaceFolderLabel/${project?.folderName.orEmpty()}",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = NeonGreen,
+                    )
+                  }
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                      onClick = {
+                        onSyncStorage()
+                        onDismiss()
+                      },
+                      enabled = project != null,
+                      modifier = Modifier.weight(1f),
+                    ) {
+                      Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
+                      Spacer(Modifier.width(4.dp))
+                      Text("Sync Folder")
+                    }
+                    OutlinedButton(onClick = onPickWorkspaceFolder, modifier = Modifier.weight(1f)) {
+                      Text("Pick Root")
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          2 -> {
             // Cross-File Search & Symbol Navigator
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
               Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -282,7 +411,7 @@ fun ProjectInspectorDialog(
             }
           }
 
-          2 -> {
+          3 -> {
             // Gradle Dependency Inspector & Manifest Permissions Inspector
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
               item {
@@ -326,7 +455,7 @@ fun ProjectInspectorDialog(
             }
           }
 
-          3 -> {
+          4 -> {
             // Code Snippets Library
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
               items(snippets, key = { it.id }) { sn ->

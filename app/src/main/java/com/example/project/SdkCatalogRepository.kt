@@ -120,7 +120,7 @@ class SdkCatalogRepository(
     }
 
     fun baselineSdkCatalog(): List<AndroidSdkPlatform> =
-      (36 downTo 21).map { api ->
+      (37 downTo 21).map { api ->
         val (ver, code) = versionInfoForApi(api)
         AndroidSdkPlatform(
           apiLevel = api,
@@ -203,6 +203,7 @@ class SdkCatalogRepository(
 
     fun versionInfoForApi(api: Int): Pair<String, String> =
       when (api) {
+        38 -> "Android 18" to "Next"
         37 -> "Android 17" to "Cinnamon"
         36 -> "Android 16" to "Baklava"
         35 -> "Android 15" to "Vanilla Ice Cream"

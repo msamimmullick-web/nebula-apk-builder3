@@ -1,10 +1,13 @@
 package com.example
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -58,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -137,12 +141,32 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
   val hasReleaseSigning by viewModel.hasReleaseSigning.collectAsStateWithLifecycle()
   val discoveryNotice by viewModel.discoveryNotice.collectAsStateWithLifecycle()
 
+  val context = LocalContext.current
   val navController = rememberNavController()
   val backStackEntry by navController.currentBackStackEntryAsState()
   val currentRoute = backStackEntry?.destination?.route ?: ROUTE_DASHBOARD
   val snackbarHostState = remember { SnackbarHostState() }
   var aiInitialSubTab by remember { mutableIntStateOf(0) }
   var showSplashOverlay by remember { mutableStateOf(true) }
+
+  val folderTreePickerLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+      uri?.let { treeUri ->
+        runCatching {
+          context.contentResolver.takePersistableUriPermission(
+            treeUri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+          )
+        }
+        val label =
+          treeUri.lastPathSegment
+            ?.substringAfterLast(':')
+            ?.substringAfterLast('/')
+            ?.ifBlank { treeUri.toString() }
+            ?: treeUri.toString()
+        viewModel.setExternalWorkspaceTree(treeUri.toString(), label)
+      }
+    }
 
   LaunchedEffect(Unit) {
     delay(650L)
@@ -286,6 +310,13 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                     },
                     onNavigateProjects = { navigateTo(ROUTE_PROJECTS) },
                     onOpenGitHubConfig = { viewModel.openChangeConfigurationSheet() },
+                    aiProjectDraftState = uiState.aiProjectDraftState,
+                    workspaceFolderLabel = prefs.externalWorkspaceLabel,
+                    onPickWorkspaceFolder = { folderTreePickerLauncher.launch(null) },
+                    onGenerateAiProjectBlueprint = { idea, lang, minSdk, compSdk, targSdk ->
+                      viewModel.generateAiProjectBlueprintForCreation(idea, lang, minSdk, compSdk, targSdk)
+                    },
+                    onClearAiProjectDraft = { viewModel.clearAiProjectBlueprint() },
                   )
                 }
 
@@ -323,6 +354,12 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                       aiInitialSubTab = 0
                       navigateTo(ROUTE_AI)
                     },
+                    workspaceFolderLabel = prefs.externalWorkspaceLabel,
+                    onSyncStorage = { viewModel.syncActiveProjectWithStorage() },
+                    onUpdateProjectSdks = { min, compile, target ->
+                      viewModel.updateActiveProjectSdks(min, compile, target)
+                    },
+                    onPickWorkspaceFolder = { folderTreePickerLauncher.launch(null) },
                   )
                 }
 
@@ -358,6 +395,14 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                       navigateTo(ROUTE_STUDIO)
                     },
                     onExportActiveZip = { stream -> viewModel.exportActiveProjectZip(stream) },
+                    hasAiKey = hasGeminiKey || configuredProviders.isNotEmpty(),
+                    aiProjectDraftState = uiState.aiProjectDraftState,
+                    workspaceFolderLabel = prefs.externalWorkspaceLabel,
+                    onPickWorkspaceFolder = { folderTreePickerLauncher.launch(null) },
+                    onGenerateAiProjectBlueprint = { idea, lang, minSdk, compSdk, targSdk ->
+                      viewModel.generateAiProjectBlueprintForCreation(idea, lang, minSdk, compSdk, targSdk)
+                    },
+                    onClearAiProjectDraft = { viewModel.clearAiProjectBlueprint() },
                   )
                 }
 
@@ -449,6 +494,9 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                     onClearReleaseSigning = { viewModel.clearReleaseSigningConfig() },
                     onClearVaultSecrets = { viewModel.clearAllVaultSecrets() },
                     onShowMessage = { viewModel.showMessage(it) },
+                    workspaceFolderLabel = prefs.externalWorkspaceLabel,
+                    onPickWorkspaceFolder = { folderTreePickerLauncher.launch(null) },
+                    onClearWorkspaceFolder = { viewModel.setExternalWorkspaceTree("", "") },
                   )
                 }
               }

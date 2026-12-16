@@ -36,6 +36,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,6 +49,7 @@ import com.example.data.db.BuildHistoryEntity
 import com.example.data.db.BuildPresetEntity
 import com.example.project.AndroidProject
 import com.example.project.GeneratedIconResources
+import com.example.project.ProgrammingLanguage
 import com.example.project.ProjectCreationConfig
 import com.example.project.ProjectHealthReport
 import com.example.project.ProjectSummary
@@ -56,7 +58,10 @@ import com.example.ui.components.GlassSurfaceCard
 import com.example.ui.components.ProjectIconThumbnail
 import com.example.ui.theme.LocalNebulaGlass
 import com.example.ui.theme.NeonGreen
+import com.example.viewmodel.AiProjectDraftState
 import com.example.viewmodel.SdkCatalogState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -80,6 +85,11 @@ fun DashboardScreen(
   onNavigateAi: () -> Unit,
   onNavigateProjects: () -> Unit,
   onOpenGitHubConfig: () -> Unit,
+  aiProjectDraftState: AiProjectDraftState = AiProjectDraftState(),
+  workspaceFolderLabel: String = "",
+  onPickWorkspaceFolder: () -> Unit = {},
+  onGenerateAiProjectBlueprint: (String, ProgrammingLanguage, Int, Int, Int) -> Unit = { _, _, _, _, _ -> },
+  onClearAiProjectDraft: () -> Unit = {},
 ) {
   val glass = LocalNebulaGlass.current
   var showCreateWizard by remember { mutableStateOf(false) }
@@ -153,8 +163,8 @@ fun DashboardScreen(
     // 2. Active Workspace Hero & Deterministic Project Health Score
     if (activeProject != null) {
       item {
-        val iconBytes = remember(activeProject.id, activeProject.updatedAt) {
-          onLoadProjectIconPreview(activeProject.id)
+        val iconBytes by produceState<ByteArray?>(initialValue = null, key1 = activeProject.id, key2 = activeProject.updatedAt) {
+          value = withContext(Dispatchers.IO) { onLoadProjectIconPreview(activeProject.id) }
         }
         GlassSurfaceCard(modifier = Modifier.fillMaxWidth(), accentBorder = glass.secondaryNeon) {
           Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -274,7 +284,9 @@ fun DashboardScreen(
 
       LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         items(projects.take(6), key = { it.id }) { proj ->
-          val iconBytes = remember(proj.id, proj.updatedAt) { onLoadProjectIconPreview(proj.id) }
+          val iconBytes by produceState<ByteArray?>(initialValue = null, key1 = proj.id, key2 = proj.updatedAt) {
+            value = withContext(Dispatchers.IO) { onLoadProjectIconPreview(proj.id) }
+          }
           val lastBuild = recentBuilds.firstOrNull { it.projectId == proj.id }
           GlassSurfaceCard(
             modifier =
@@ -374,11 +386,21 @@ fun DashboardScreen(
       sdkCatalogState = sdkCatalogState,
       presets = presets,
       onRefreshSdkCatalog = onRefreshSdkCatalog,
-      onDismiss = { showCreateWizard = false },
+      onDismiss = {
+        showCreateWizard = false
+        onClearAiProjectDraft()
+      },
       onCreateConfiguredProject = { config, icon ->
         showCreateWizard = false
+        onClearAiProjectDraft()
         onCreateConfiguredProject(config, icon)
       },
+      hasAiKey = hasAiKey,
+      aiProjectDraftState = aiProjectDraftState,
+      workspaceFolderLabel = workspaceFolderLabel,
+      onPickWorkspaceFolder = onPickWorkspaceFolder,
+      onGenerateAiBlueprint = onGenerateAiProjectBlueprint,
+      onClearAiBlueprint = onClearAiProjectDraft,
     )
   }
 }

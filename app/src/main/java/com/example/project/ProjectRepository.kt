@@ -18,8 +18,20 @@ import java.util.zip.ZipOutputStream
 
 class ProjectRepository(private val context: Context) {
 
+  data class ProjectSyncResult(
+    val project: AndroidProject,
+    val updatedCount: Int = 0,
+    val addedCount: Int = 0,
+  ) {
+    val totalSynced: Int
+      get() = updatedCount + addedCount
+  }
+
   private val projectsRootDir: File
     get() = File(context.filesDir, "nebula_projects").apply { mkdirs() }
+
+  val externalProjectsRootDir: File
+    get() = (context.getExternalFilesDir("NebulaProjects") ?: File(context.filesDir, "NebulaProjects")).apply { mkdirs() }
 
   private val backupsRootDir: File
     get() = File(context.filesDir, "nebula_backups").apply { mkdirs() }
@@ -60,17 +72,25 @@ class ProjectRepository(private val context: Context) {
   suspend fun createProject(
     config: ProjectCreationConfig,
     iconResources: GeneratedIconResources? = null,
+    workspaceTreeUri: String? = null,
   ): AndroidProject =
     withContext(Dispatchers.IO) {
       val id = UUID.randomUUID().toString()
       val cleanName = config.name.trim().ifBlank { "NebulaApp" }
       val cleanPkg = sanitizePackageName(config.packageName)
       val cleanAppId = config.applicationId.trim().ifBlank { cleanPkg }
+      val folderName = allocateUniqueFolderName(cleanName)
+      val externalDir = File(externalProjectsRootDir, folderName)
+      val locationDisplay =
+        config.projectLocation.trim()
+          .takeIf { it.isNotBlank() && it != "internal/nebula_projects" }
+          ?: externalDir.absolutePath
       val normalizedConfig =
         config.copy(
           name = cleanName,
           packageName = cleanPkg,
           applicationId = cleanAppId,
+          projectLocation = locationDisplay,
         )
       val now = System.currentTimeMillis()
       var files = ProjectScaffolder.createProjectFiles(normalizedConfig)
@@ -89,7 +109,8 @@ class ProjectRepository(private val context: Context) {
           targetSdk = normalizedConfig.targetSdk,
           compileSdk = normalizedConfig.compileSdk,
           applicationId = cleanAppId,
-          projectLocation = normalizedConfig.projectLocation.ifBlank { "internal/nebula_projects/$id" },
+          projectLocation = externalDir.absolutePath,
+          folderName = folderName,
           programmingLanguage = normalizedConfig.language,
           template = normalizedConfig.template,
           gradleVersion = normalizedConfig.gradleVersion,
@@ -103,7 +124,7 @@ class ProjectRepository(private val context: Context) {
           updatedAt = now,
           files = files,
         )
-      saveProjectSync(project)
+      saveProjectSync(project, workspaceTreeUri = workspaceTreeUri)
       refreshProjectList()
       project
     }
@@ -130,7 +151,10 @@ class ProjectRepository(private val context: Context) {
     return (filtered + iconResources.files).sortedBy { it.relativePath }
   }
 
-  suspend fun openProject(projectId: String): AndroidProject? =
+  suspend fun openProject(
+    projectId: String,
+    workspaceTreeUri: String? = null,
+  ): AndroidProject? =
     withContext(Dispatchers.IO) {
       val dir = resolveProjectDir(projectId) ?: return@withContext null
       val metaFile = File(dir, METADATA_FILE)
@@ -180,37 +204,68 @@ class ProjectRepository(private val context: Context) {
         } else {
           emptyList()
         }
-      AndroidProject(
-        id = json.getString("id"),
-        name = json.getString("name"),
-        packageName = json.getString("packageName"),
-        mode = mode,
-        versionName = json.optString("versionName", "1.0.0"),
-        versionCode = json.optInt("versionCode", 1),
-        minSdk = json.optInt("minSdk", 24),
-        targetSdk = json.optInt("targetSdk", 36),
-        compileSdk = json.optInt("compileSdk", json.optInt("targetSdk", 36)),
-        applicationId = json.optString("applicationId", json.getString("packageName")),
-        projectLocation = json.optString("projectLocation", ""),
-        programmingLanguage = language,
-        template = template,
-        gradleVersion = json.optString("gradleVersion", "8.11.1"),
-        agpVersion = json.optString("agpVersion", "8.8.2"),
-        javaVersion = json.optString("javaVersion", "17"),
-        kotlinVersion = json.optString("kotlinVersion", "2.1.10"),
-        buildConfiguration = json.optString("buildConfiguration", "debug"),
-        description = json.optString("description", ""),
-        hasCustomIcon = json.optBoolean("hasCustomIcon", false),
-        createdAt = json.optLong("createdAt", System.currentTimeMillis()),
-        updatedAt = json.optLong("updatedAt", System.currentTimeMillis()),
-        files = files,
-      )
+      val projectName = json.getString("name")
+      val resolvedFolderName =
+        json.optString("folderName", "").ifBlank { sanitizeFolderName(projectName) }
+      val resolvedExtDir = File(externalProjectsRootDir, resolvedFolderName)
+      val loaded =
+        AndroidProject(
+          id = json.getString("id"),
+          name = projectName,
+          packageName = json.getString("packageName"),
+          mode = mode,
+          versionName = json.optString("versionName", "1.0.0"),
+          versionCode = json.optInt("versionCode", 1),
+          minSdk = json.optInt("minSdk", 24),
+          targetSdk = json.optInt("targetSdk", 36),
+          compileSdk = json.optInt("compileSdk", json.optInt("targetSdk", 36)),
+          applicationId = json.optString("applicationId", json.getString("packageName")),
+          projectLocation = json.optString("projectLocation", "").ifBlank { resolvedExtDir.absolutePath },
+          folderName = resolvedFolderName,
+          programmingLanguage = language,
+          template = template,
+          gradleVersion = json.optString("gradleVersion", "8.11.1"),
+          agpVersion = json.optString("agpVersion", "8.8.2"),
+          javaVersion = json.optString("javaVersion", "17"),
+          kotlinVersion = json.optString("kotlinVersion", "2.1.10"),
+          buildConfiguration = json.optString("buildConfiguration", "debug"),
+          description = json.optString("description", ""),
+          hasCustomIcon = json.optBoolean("hasCustomIcon", false),
+          createdAt = json.optLong("createdAt", System.currentTimeMillis()),
+          updatedAt = json.optLong("updatedAt", System.currentTimeMillis()),
+          files = files,
+        )
+      val synced = syncExternalChangesIntoProjectSync(loaded, workspaceTreeUri = workspaceTreeUri)
+      if (synced.totalSynced > 0) {
+        saveProjectSync(synced.project, workspaceTreeUri = workspaceTreeUri)
+        refreshProjectList()
+      }
+      synced.project
     }
 
-  suspend fun saveProject(project: AndroidProject) =
+  suspend fun saveProject(project: AndroidProject, workspaceTreeUri: String? = null) =
     withContext(Dispatchers.IO) {
-      saveProjectSync(project.copy(updatedAt = System.currentTimeMillis()))
+      val folder = project.folderName.ifBlank { sanitizeFolderName(project.name) }
+      val extDir = File(externalProjectsRootDir, folder)
+      val normalized =
+        project.copy(
+          folderName = folder,
+          projectLocation = extDir.absolutePath,
+          updatedAt = System.currentTimeMillis(),
+        )
+      saveProjectSync(normalized, workspaceTreeUri = workspaceTreeUri)
       refreshProjectList()
+    }
+
+  suspend fun syncProjectWithExternalStorage(
+    project: AndroidProject,
+    workspaceTreeUri: String? = null,
+  ): ProjectSyncResult =
+    withContext(Dispatchers.IO) {
+      val syncRes = syncExternalChangesIntoProjectSync(project, workspaceTreeUri)
+      saveProjectSync(syncRes.project, workspaceTreeUri = workspaceTreeUri)
+      refreshProjectList()
+      syncRes
     }
 
   suspend fun renameProject(projectId: String, newName: String): AndroidProject? =
@@ -227,10 +282,15 @@ class ProjectRepository(private val context: Context) {
     withContext(Dispatchers.IO) {
       val existing = openProject(projectId) ?: return@withContext null
       val now = System.currentTimeMillis()
+      val dupName = "${existing.name} Copy"
+      val dupFolder = allocateUniqueFolderName(dupName)
+      val extDir = File(externalProjectsRootDir, dupFolder)
       val copy =
         existing.copy(
           id = UUID.randomUUID().toString(),
-          name = "${existing.name} Copy",
+          name = dupName,
+          folderName = dupFolder,
+          projectLocation = extDir.absolutePath,
           createdAt = now,
           updatedAt = now,
         )
@@ -239,9 +299,21 @@ class ProjectRepository(private val context: Context) {
       copy
     }
 
-  suspend fun deleteProject(projectId: String) =
+  suspend fun deleteProject(projectId: String, workspaceTreeUri: String? = null) =
     withContext(Dispatchers.IO) {
-      resolveProjectDir(projectId)?.deleteRecursively()
+      val dir = resolveProjectDir(projectId)
+      val folderName =
+        dir?.let { File(it, METADATA_FILE) }
+          ?.takeIf { it.exists() }
+          ?.let { runCatching { JSONObject(it.readText()).optString("folderName", "") }.getOrNull() }
+          .orEmpty()
+      dir?.deleteRecursively()
+      if (folderName.isNotBlank()) {
+        File(externalProjectsRootDir, folderName).deleteRecursively()
+        if (!workspaceTreeUri.isNullOrBlank()) {
+          SafStorageSyncHelper.deleteProjectTreeFolder(context, workspaceTreeUri, folderName)
+        }
+      }
       refreshProjectList()
     }
 
@@ -334,12 +406,17 @@ class ProjectRepository(private val context: Context) {
           }
 
         val now = System.currentTimeMillis()
+        val cleanName = projectName.trim().ifBlank { "Imported Project" }
+        val folderName = allocateUniqueFolderName(cleanName)
+        val extDir = File(externalProjectsRootDir, folderName)
         val project =
           AndroidProject(
             id = UUID.randomUUID().toString(),
-            name = projectName.trim().ifBlank { "Imported Project" },
+            name = cleanName,
             packageName = detectedPkg,
             applicationId = detectedPkg,
+            projectLocation = extDir.absolutePath,
+            folderName = folderName,
             mode = mode,
             programmingLanguage = lang,
             createdAt = now,
@@ -394,24 +471,17 @@ class ProjectRepository(private val context: Context) {
     return importedFiles
   }
 
-  private fun saveProjectSync(project: AndroidProject) {
+  private fun saveProjectSync(project: AndroidProject, workspaceTreeUri: String? = null) {
     val dir = File(projectsRootDir, project.id).apply { mkdirs() }
-    val filesDir = File(dir, FILES_SUBDIR)
-    if (filesDir.exists()) filesDir.deleteRecursively()
-    filesDir.mkdirs()
+    val folderName = project.folderName.ifBlank { allocateUniqueFolderName(project.name, excludeId = project.id) }
+    val extFilesDir = File(externalProjectsRootDir, folderName)
+    val effectiveLocation = project.projectLocation.ifBlank { extFilesDir.absolutePath }
 
-    val canonicalRoot = filesDir.canonicalPath + File.separator
-    for (file in project.files) {
-      val cleanRel = file.relativePath.replace('\\', '/').trimStart('/')
-      if (cleanRel.contains("..")) continue
-      val outFile = File(filesDir, cleanRel)
-      if (!outFile.canonicalPath.startsWith(canonicalRoot)) continue
-      outFile.parentFile?.mkdirs()
-      if (file.isBinary && file.base64Content.isNotBlank()) {
-        outFile.writeBytes(Base64.decode(file.base64Content, Base64.NO_WRAP))
-      } else {
-        outFile.writeText(file.content)
-      }
+    writeFilesToDirectory(File(dir, FILES_SUBDIR), project.files, project.updatedAt)
+    writeFilesToDirectory(extFilesDir, project.files, project.updatedAt)
+
+    if (!workspaceTreeUri.isNullOrBlank()) {
+      SafStorageSyncHelper.writeProjectToTreeFolder(context, workspaceTreeUri, folderName, project.files)
     }
 
     val metaJson =
@@ -420,7 +490,8 @@ class ProjectRepository(private val context: Context) {
         put("name", project.name)
         put("packageName", project.packageName)
         put("applicationId", project.applicationId)
-        put("projectLocation", project.projectLocation)
+        put("projectLocation", effectiveLocation)
+        put("folderName", folderName)
         put("mode", project.mode.name)
         put("programmingLanguage", project.programmingLanguage.name)
         put("template", project.template.name)
@@ -443,6 +514,174 @@ class ProjectRepository(private val context: Context) {
     File(dir, METADATA_FILE).writeText(metaJson.toString())
   }
 
+  private fun writeFilesToDirectory(
+    targetRoot: File,
+    files: List<ProjectFile>,
+    timestampMs: Long,
+  ) {
+    val expectedPaths = files.map { it.relativePath.replace('\\', '/').trimStart('/') }.toSet()
+    if (targetRoot.exists()) {
+      targetRoot
+        .walkBottomUp()
+        .filter { it.isFile }
+        .forEach { existing ->
+          val rel = existing.relativeTo(targetRoot).invariantSeparatorsPath
+          if (rel !in expectedPaths) existing.delete()
+        }
+    }
+    targetRoot.mkdirs()
+    val canonicalRoot = targetRoot.canonicalPath + File.separator
+    for (file in files) {
+      val cleanRel = file.relativePath.replace('\\', '/').trimStart('/')
+      if (cleanRel.isBlank() || cleanRel.contains("..")) continue
+      val outFile = File(targetRoot, cleanRel)
+      if (!outFile.canonicalPath.startsWith(canonicalRoot)) continue
+      outFile.parentFile?.mkdirs()
+      val targetBytes =
+        if (file.isBinary && file.base64Content.isNotBlank()) {
+          Base64.decode(file.base64Content, Base64.NO_WRAP)
+        } else {
+          file.content.toByteArray(Charsets.UTF_8)
+        }
+      val needsWrite = !outFile.exists() || outFile.length().toInt() != targetBytes.size || !outFile.readBytes().contentEquals(targetBytes)
+      if (needsWrite) {
+        outFile.writeBytes(targetBytes)
+        outFile.setLastModified(timestampMs.coerceAtLeast(1L))
+      }
+    }
+  }
+
+  private fun syncExternalChangesIntoProjectSync(
+    project: AndroidProject,
+    workspaceTreeUri: String?,
+  ): ProjectSyncResult {
+    val folderName = project.folderName.ifBlank { sanitizeFolderName(project.name) }
+    val extDir = File(externalProjectsRootDir, folderName)
+    val fileMap = project.files.associateBy { it.relativePath }.toMutableMap()
+    var updatedCount = 0
+    var addedCount = 0
+
+    // 1. Check dedicated app-external folder in phone storage (Android/data/<pkg>/files/NebulaProjects/<folderName>)
+    if (extDir.exists() && extDir.isDirectory) {
+      val canonicalRoot = extDir.canonicalPath + File.separator
+      val externalFiles =
+        extDir.walkTopDown().filter { it.isFile }.toList()
+      for (f in externalFiles) {
+        if (!f.canonicalPath.startsWith(canonicalRoot)) continue
+        val rel = f.relativeTo(extDir).invariantSeparatorsPath
+        if (rel.isBlank() || rel.contains("..") || rel.startsWith("build/") || rel.startsWith(".gradle/") || !isSupportedImportFile(rel)) {
+          continue
+        }
+        val existing = fileMap[rel]
+        val modifiedExternally = f.lastModified() > project.updatedAt + 500L
+        if (existing == null || modifiedExternally) {
+          val converted = externalBytesToProjectFile(rel, f.readBytes(), project.mode)
+          val differs = existing == null || existing.content != converted.content || existing.base64Content != converted.base64Content
+          if (differs) {
+            fileMap[rel] = converted
+            if (existing == null) addedCount++ else updatedCount++
+          }
+        }
+      }
+    }
+
+    // 2. Also check optional user-picked shared phone storage SAF tree if configured
+    if (!workspaceTreeUri.isNullOrBlank()) {
+      val safModified =
+        SafStorageSyncHelper.readModifiedFilesFromTreeFolder(
+          context = context,
+          treeUriString = workspaceTreeUri,
+          folderName = folderName,
+          sinceTimestampMs = project.updatedAt + 500L,
+        )
+      for (item in safModified) {
+        if (!isSupportedImportFile(item.relativePath)) continue
+        val existing = fileMap[item.relativePath]
+        val converted = externalBytesToProjectFile(item.relativePath, item.bytes, project.mode)
+        val differs = existing == null || existing.content != converted.content || existing.base64Content != converted.base64Content
+        if (differs) {
+          fileMap[item.relativePath] = converted
+          if (existing == null) addedCount++ else updatedCount++
+        }
+      }
+    }
+
+    val updatedProject =
+      if (updatedCount + addedCount > 0) {
+        project.copy(
+          folderName = folderName,
+          projectLocation = project.projectLocation.ifBlank { extDir.absolutePath },
+          files = fileMap.values.sortedBy { it.relativePath },
+          updatedAt = System.currentTimeMillis(),
+        )
+      } else {
+        project.copy(
+          folderName = folderName,
+          projectLocation = project.projectLocation.ifBlank { extDir.absolutePath },
+        )
+      }
+    return ProjectSyncResult(updatedProject, updatedCount = updatedCount, addedCount = addedCount)
+  }
+
+  private fun externalBytesToProjectFile(
+    relativePath: String,
+    bytes: ByteArray,
+    mode: ProjectMode,
+  ): ProjectFile {
+    val lang = FileLanguage.fromPath(relativePath)
+    return if (lang.isBinaryDefault) {
+      ProjectFile(
+        relativePath = relativePath,
+        content = "[Binary Asset: ${bytes.size} bytes]",
+        isAutoManaged = false,
+        isBinary = true,
+        base64Content = Base64.encodeToString(bytes, Base64.NO_WRAP),
+      )
+    } else {
+      ProjectFile(
+        relativePath = relativePath,
+        content = bytes.toString(Charsets.UTF_8),
+        isAutoManaged =
+          mode == ProjectMode.SINGLE_JAVA &&
+            !relativePath.endsWith("MainActivity.java") &&
+            !relativePath.endsWith("MainActivity.kt"),
+      )
+    }
+  }
+
+  fun sanitizeFolderName(rawName: String): String =
+    rawName
+      .trim()
+      .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+      .trim('_', '.')
+      .ifBlank { "NebulaProject" }
+      .take(48)
+
+  private fun allocateUniqueFolderName(projectName: String, excludeId: String? = null): String {
+    val base = sanitizeFolderName(projectName)
+    val existingFolders =
+      projectsRootDir
+        .listFiles()
+        ?.filter { it.isDirectory && it.name != excludeId && File(it, METADATA_FILE).exists() }
+        ?.mapNotNull { dir ->
+          runCatching { JSONObject(File(dir, METADATA_FILE).readText()).optString("folderName", "") }.getOrNull()
+        }
+        ?.filter { it.isNotBlank() }
+        ?.toSet()
+        .orEmpty()
+    if (base !in existingFolders && !File(externalProjectsRootDir, base).exists()) {
+      return base
+    }
+    var suffix = 2
+    while (true) {
+      val candidate = "${base}_$suffix"
+      if (candidate !in existingFolders && !File(externalProjectsRootDir, candidate).exists()) {
+        return candidate
+      }
+      suffix++
+    }
+  }
+
   private fun readSummary(dir: File): ProjectSummary? {
     return try {
       val json = JSONObject(File(dir, METADATA_FILE).readText())
@@ -452,9 +691,12 @@ class ProjectRepository(private val context: Context) {
       val language =
         runCatching { ProgrammingLanguage.valueOf(json.optString("programmingLanguage")) }
           .getOrDefault(ProgrammingLanguage.JAVA)
+      val name = json.getString("name")
+      val folderName = json.optString("folderName", "").ifBlank { sanitizeFolderName(name) }
+      val loc = json.optString("projectLocation", "").ifBlank { File(externalProjectsRootDir, folderName).absolutePath }
       ProjectSummary(
         id = json.getString("id"),
-        name = json.getString("name"),
+        name = name,
         packageName = json.getString("packageName"),
         applicationId = json.optString("applicationId", json.getString("packageName")),
         mode = mode,
@@ -466,6 +708,8 @@ class ProjectRepository(private val context: Context) {
         compileSdk = json.optInt("compileSdk", json.optInt("targetSdk", 36)),
         targetSdk = json.optInt("targetSdk", 36),
         hasCustomIcon = json.optBoolean("hasCustomIcon", false),
+        folderName = folderName,
+        projectLocation = loc,
       )
     } catch (_: Exception) {
       null

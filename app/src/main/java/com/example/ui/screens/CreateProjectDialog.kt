@@ -25,12 +25,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -39,6 +43,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -48,6 +53,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -71,10 +77,13 @@ import com.example.project.GeneratedIconResources
 import com.example.project.LauncherIconGenerator
 import com.example.project.ProgrammingLanguage
 import com.example.project.ProjectCreationConfig
+import com.example.project.ProjectFile
 import com.example.project.ProjectMode
 import com.example.project.ProjectTemplate
 import com.example.project.SdkCatalogRepository
 import com.example.ui.theme.LocalNebulaGlass
+import com.example.ui.theme.NeonGreen
+import com.example.viewmodel.AiProjectDraftState
 import com.example.viewmodel.SdkCatalogState
 
 @Composable
@@ -84,6 +93,12 @@ fun CreateProjectDialog(
   onRefreshSdkCatalog: () -> Unit,
   onDismiss: () -> Unit,
   onCreateConfiguredProject: (ProjectCreationConfig, GeneratedIconResources?) -> Unit,
+  hasAiKey: Boolean = false,
+  aiProjectDraftState: AiProjectDraftState = AiProjectDraftState(),
+  workspaceFolderLabel: String = "",
+  onPickWorkspaceFolder: () -> Unit = {},
+  onGenerateAiBlueprint: (idea: String, language: ProgrammingLanguage, minSdk: Int, compileSdk: Int, targetSdk: Int) -> Unit = { _, _, _, _, _ -> },
+  onClearAiBlueprint: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val glass = LocalNebulaGlass.current
@@ -100,10 +115,15 @@ fun CreateProjectDialog(
   var minSdk by remember { mutableIntStateOf(24) }
   var compileSdk by remember { mutableIntStateOf(36) }
   var targetSdk by remember { mutableIntStateOf(36) }
+  var useCustomCompileSdk by remember { mutableStateOf(false) }
+  var customCompileSdkText by remember { mutableStateOf("36") }
   var useCustomTargetSdk by remember { mutableStateOf(false) }
   var customTargetSdkText by remember { mutableStateOf("36") }
   var sdkSelectorTarget by remember { mutableStateOf<String?>(null) } // "min" | "compile" | "target"
   var sdkSearchQuery by remember { mutableStateOf("") }
+
+  var aiIdeaPrompt by remember { mutableStateOf("") }
+  var aiGeneratedFiles by remember { mutableStateOf<List<ProjectFile>>(emptyList()) }
 
   var gradleVersion by remember { mutableStateOf("8.11.1") }
   var agpVersion by remember { mutableStateOf("8.8.2") }
@@ -114,6 +134,22 @@ fun CreateProjectDialog(
   var versionCodeText by remember { mutableStateOf("1") }
   var description by remember { mutableStateOf("Android application crafted in Nebula IDE 2.0") }
   var showToolchainSection by remember { mutableStateOf(false) }
+
+  LaunchedEffect(aiProjectDraftState.blueprint) {
+    val bp = aiProjectDraftState.blueprint ?: return@LaunchedEffect
+    name = bp.name
+    packageName = bp.packageName
+    if (!appIdManuallyEdited) applicationId = bp.applicationId
+    language = bp.language
+    template = bp.template
+    description = bp.description
+    minSdk = bp.minSdk
+    compileSdk = bp.compileSdk
+    customCompileSdkText = bp.compileSdk.toString()
+    targetSdk = bp.targetSdk
+    customTargetSdkText = bp.targetSdk.toString()
+    aiGeneratedFiles = bp.initialFiles
+  }
 
   // App Icon Upload & Generator State
   var rawIconBytes by remember { mutableStateOf<ByteArray?>(null) }
@@ -140,11 +176,13 @@ fun CreateProjectDialog(
       }
     }
 
+  val resolvedCompileSdk =
+    if (useCustomCompileSdk) (customCompileSdkText.toIntOrNull() ?: compileSdk) else compileSdk
   val resolvedTargetSdk =
     if (useCustomTargetSdk) (customTargetSdkText.toIntOrNull() ?: targetSdk) else targetSdk
   val sdkWarnings =
-    remember(minSdk, compileSdk, resolvedTargetSdk) {
-      SdkCatalogRepository.validateSdkCombination(minSdk, compileSdk, resolvedTargetSdk)
+    remember(minSdk, resolvedCompileSdk, resolvedTargetSdk) {
+      SdkCatalogRepository.validateSdkCombination(minSdk, resolvedCompileSdk, resolvedTargetSdk)
     }
   val hasSdkBlockingError = sdkWarnings.any { it.isError }
 
@@ -154,7 +192,7 @@ fun CreateProjectDialog(
       Column {
         Text("Create Android Project", style = MaterialTheme.typography.titleLarge)
         Text(
-          "Configure SDKs, toolchain, templates & launcher icon",
+          "AI Architect, custom Compile SDK, folder sync & templates",
           style = MaterialTheme.typography.labelSmall,
           color = glass.textSecondary,
         )
@@ -162,9 +200,68 @@ fun CreateProjectDialog(
     },
     text = {
       Column(
-        modifier = Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+        modifier = Modifier.heightIn(max = 540.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
+        // AI Smart Project Architect Card
+        Surface(
+          color = (if (hasAiKey) glass.secondaryNeon else glass.cardBg).copy(alpha = if (hasAiKey) 0.12f else 0.72f),
+          shape = RoundedCornerShape(12.dp),
+          modifier = Modifier.fillMaxWidth().border(1.dp, glass.secondaryNeon.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
+        ) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = glass.primaryNeon, modifier = Modifier.size(16.dp))
+              Text("AI Smart Project Architect", style = MaterialTheme.typography.titleMedium, color = glass.textPrimary)
+            }
+            Text(
+              if (hasAiKey) "Describe what app to build and AI will configure settings and write working starter files."
+              else "Connect an AI key in AI Studio to auto-scaffold apps from your description.",
+              style = MaterialTheme.typography.labelSmall,
+              color = glass.textSecondary,
+            )
+            OutlinedTextField(
+              value = aiIdeaPrompt,
+              onValueChange = { aiIdeaPrompt = it },
+              label = { Text("Describe your app idea (optional)") },
+              placeholder = { Text("e.g. Offline expense tracker with dark cards and summary") },
+              maxLines = 2,
+              modifier = Modifier.fillMaxWidth().testTag("ai_project_idea_input"),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+              Button(
+                onClick = {
+                  onGenerateAiBlueprint(aiIdeaPrompt, language, minSdk, resolvedCompileSdk, resolvedTargetSdk)
+                },
+                enabled = hasAiKey && aiIdeaPrompt.isNotBlank() && !aiProjectDraftState.isGenerating,
+                modifier = Modifier.testTag("ai_generate_blueprint_button"),
+              ) {
+                Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (aiProjectDraftState.isGenerating) "Building Blueprint..." else "Auto-Build with AI")
+              }
+              if (aiGeneratedFiles.isNotEmpty()) {
+                TextButton(
+                  onClick = {
+                    aiGeneratedFiles = emptyList()
+                    onClearAiBlueprint()
+                  },
+                ) {
+                  Text("Clear (${aiGeneratedFiles.size} files)")
+                }
+              }
+            }
+            if (aiProjectDraftState.isGenerating) {
+              LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = glass.primaryNeon)
+            }
+            if (aiProjectDraftState.statusMessage.isNotBlank()) {
+              Text(aiProjectDraftState.statusMessage, style = MaterialTheme.typography.labelSmall, color = NeonGreen)
+            }
+            aiProjectDraftState.errorMessage?.let { err ->
+              Text(err, style = MaterialTheme.typography.labelSmall, color = glass.errorColor)
+            }
+          }
+        }
         // Optional Quick Build Preset Loader
         if (presets.isNotEmpty()) {
           Text("Quick Build Presets", style = MaterialTheme.typography.labelMedium, color = glass.secondaryNeon)
@@ -178,6 +275,7 @@ fun CreateProjectDialog(
                 onClick = {
                   minSdk = preset.minSdk
                   compileSdk = preset.compileSdk
+                  customCompileSdkText = preset.compileSdk.toString()
                   targetSdk = preset.targetSdk
                   customTargetSdkText = preset.targetSdk.toString()
                   gradleVersion = preset.gradleVersion
@@ -229,13 +327,44 @@ fun CreateProjectDialog(
           singleLine = true,
           modifier = Modifier.fillMaxWidth().testTag("create_project_appid_input"),
         )
-        OutlinedTextField(
-          value = projectLocation,
-          onValueChange = { projectLocation = it },
-          label = { Text("Project Location") },
-          singleLine = true,
+        val folderPreview =
+          name.trim().replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_', '.').ifBlank { "NebulaProject" }
+        Surface(
+          color = glass.surfaceBg.copy(alpha = 0.65f),
+          shape = RoundedCornerShape(10.dp),
           modifier = Modifier.fillMaxWidth(),
-        )
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              modifier = Modifier.weight(1f),
+            ) {
+              Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = glass.secondaryNeon, modifier = Modifier.size(16.dp))
+              Column {
+                Text(
+                  "Dedicated Folder: NebulaProjects/$folderPreview",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = glass.textPrimary,
+                )
+                if (workspaceFolderLabel.isNotBlank()) {
+                  Text(
+                    "Phone Sync Root: $workspaceFolderLabel/$folderPreview",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NeonGreen,
+                  )
+                }
+              }
+            }
+            TextButton(onClick = onPickWorkspaceFolder) {
+              Text("Pick Folder", style = MaterialTheme.typography.labelSmall)
+            }
+          }
+        }
 
         // Language & Mode
         Text("Programming Language", style = MaterialTheme.typography.labelMedium, color = glass.secondaryNeon)
@@ -330,10 +459,15 @@ fun CreateProjectDialog(
                 Text("Min: $minSdk", style = MaterialTheme.typography.labelSmall)
               }
               OutlinedButton(
-                onClick = { sdkSelectorTarget = if (sdkSelectorTarget == "compile") null else "compile" },
+                onClick = {
+                  if (!useCustomCompileSdk) {
+                    sdkSelectorTarget = if (sdkSelectorTarget == "compile") null else "compile"
+                  }
+                },
+                enabled = !useCustomCompileSdk,
                 modifier = Modifier.weight(1f).testTag("select_compile_sdk_button"),
               ) {
-                Text("Compile: $compileSdk", style = MaterialTheme.typography.labelSmall)
+                Text("Compile: $resolvedCompileSdk", style = MaterialTheme.typography.labelSmall)
               }
               OutlinedButton(
                 onClick = {
@@ -346,6 +480,61 @@ fun CreateProjectDialog(
               ) {
                 Text("Target: $resolvedTargetSdk", style = MaterialTheme.typography.labelSmall)
               }
+            }
+
+            // Quick Compile SDK Stepper (- / +)
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text("Compile SDK Level ($resolvedCompileSdk)", style = MaterialTheme.typography.labelMedium, color = glass.secondaryNeon)
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                OutlinedButton(
+                  onClick = {
+                    val next = (resolvedCompileSdk - 1).coerceAtLeast(21)
+                    compileSdk = next
+                    customCompileSdkText = next.toString()
+                  },
+                  modifier = Modifier.testTag("decrease_compile_sdk_button"),
+                ) {
+                  Icon(Icons.Filled.Remove, contentDescription = "Decrease Compile SDK", modifier = Modifier.size(16.dp))
+                }
+                OutlinedButton(
+                  onClick = {
+                    val next = (resolvedCompileSdk + 1).coerceAtMost(45)
+                    compileSdk = next
+                    customCompileSdkText = next.toString()
+                  },
+                  modifier = Modifier.testTag("increase_compile_sdk_button"),
+                ) {
+                  Icon(Icons.Filled.Add, contentDescription = "Increase Compile SDK", modifier = Modifier.size(16.dp))
+                }
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text("Custom Compile SDK", style = MaterialTheme.typography.bodyMedium, color = glass.textPrimary)
+              Switch(
+                checked = useCustomCompileSdk,
+                onCheckedChange = { useCustomCompileSdk = it },
+                modifier = Modifier.testTag("custom_compile_sdk_switch"),
+              )
+            }
+
+            if (useCustomCompileSdk) {
+              OutlinedTextField(
+                value = customCompileSdkText,
+                onValueChange = { customCompileSdkText = it.filter { c -> c.isDigit() } },
+                label = { Text("Custom Compile API Level (21–38+)") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("custom_compile_sdk_input"),
+              )
             }
 
             Row(
@@ -365,7 +554,7 @@ fun CreateProjectDialog(
               OutlinedTextField(
                 value = customTargetSdkText,
                 onValueChange = { customTargetSdkText = it.filter { c -> c.isDigit() } },
-                label = { Text("Custom Target API Level (21–37+)") },
+                label = { Text("Custom Target API Level (21–38+)") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("custom_target_sdk_input"),
@@ -414,7 +603,10 @@ fun CreateProjectDialog(
                     onSelect = {
                       when (sdkSelectorTarget) {
                         "min" -> minSdk = sdk.apiLevel
-                        "compile" -> compileSdk = sdk.apiLevel
+                        "compile" -> {
+                          compileSdk = sdk.apiLevel
+                          customCompileSdkText = sdk.apiLevel.toString()
+                        }
                         else -> {
                           targetSdk = sdk.apiLevel
                           customTargetSdkText = sdk.apiLevel.toString()
@@ -640,7 +832,7 @@ fun CreateProjectDialog(
               language = language,
               template = template,
               minSdk = minSdk,
-              compileSdk = compileSdk,
+              compileSdk = resolvedCompileSdk,
               targetSdk = resolvedTargetSdk,
               gradleVersion = gradleVersion.ifBlank { "8.11.1" },
               agpVersion = agpVersion.ifBlank { "8.8.2" },
@@ -650,6 +842,7 @@ fun CreateProjectDialog(
               versionName = versionName.ifBlank { "1.0.0" },
               versionCode = versionCodeText.toIntOrNull()?.coerceAtLeast(1) ?: 1,
               description = description,
+              initialFiles = aiGeneratedFiles,
             ),
             generatedIcon,
           )

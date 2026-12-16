@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UnfoldLess
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -63,8 +64,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -90,15 +93,18 @@ import com.example.project.FileLanguage
 import com.example.project.GeneratedIconResources
 import com.example.project.ProjectMode
 import com.example.ui.components.GlassSurfaceCard
+import com.example.ui.editor.BracketMatchInfo
 import com.example.ui.editor.CodeEditorHelpers
 import com.example.ui.editor.SyntaxHighlightVisualTransformation
 import com.example.ui.editor.SyntaxPalette
-import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalNebulaGlass
 import com.example.ui.theme.NeonGreen
 import com.example.ui.theme.SpaceGroteskFontFamily
 import com.example.viewmodel.IdeUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 @Composable
 fun StudioEditorScreen(
@@ -128,6 +134,10 @@ fun StudioEditorScreen(
   onApplyIconToProject: (GeneratedIconResources) -> Unit,
   onRunBuild: () -> Unit,
   onOpenAiAssist: () -> Unit,
+  workspaceFolderLabel: String = "",
+  onSyncStorage: () -> Unit = {},
+  onUpdateProjectSdks: (Int, Int, Int) -> Unit = { _, _, _ -> },
+  onPickWorkspaceFolder: () -> Unit = {},
 ) {
   val glass = LocalNebulaGlass.current
   val context = LocalContext.current
@@ -136,7 +146,45 @@ fun StudioEditorScreen(
   var showCreateFileDialog by remember { mutableStateOf(false) }
   var renameTargetPath by remember { mutableStateOf<String?>(null) }
   var showInspectorDialog by remember { mutableStateOf(false) }
+  var inspectorInitialTab by remember { mutableIntStateOf(0) }
   var showCodeFoldingOutline by remember { mutableStateOf(false) }
+
+  var tfv by remember(activeTab?.relativePath) {
+    val content = activeTab?.content.orEmpty()
+    mutableStateOf(TextFieldValue(content, TextRange(content.length)))
+  }
+
+  LaunchedEffect(activeTab?.relativePath, activeTab?.content) {
+    val externalContent = activeTab?.content ?: return@LaunchedEffect
+    if (tfv.text != externalContent) {
+      val safeSel = tfv.selection.start.coerceAtMost(externalContent.length)
+      tfv = TextFieldValue(externalContent, TextRange(safeSel))
+    }
+  }
+
+  LaunchedEffect(activeTab?.relativePath, tfv.text) {
+    val tab = activeTab ?: return@LaunchedEffect
+    if (tfv.text != tab.content) {
+      delay(200L)
+      onUpdateCode(tfv.text)
+    }
+  }
+
+  DisposableEffect(activeTab?.relativePath) {
+    onDispose {
+      val tab = activeTab
+      if (tab != null && tfv.text != tab.content) {
+        onUpdateCode(tfv.text)
+      }
+    }
+  }
+
+  fun flushPendingEdit() {
+    val tab = activeTab
+    if (tab != null && tfv.text != tab.content) {
+      onUpdateCode(tfv.text)
+    }
+  }
 
   val assetPicker =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -192,19 +240,26 @@ fun StudioEditorScreen(
             )
             Text(
               text =
-                if (project != null) "${project.programmingLanguage.label} • API ${project.targetSdk} • ${project.files.size} files"
+                if (project != null) "${project.programmingLanguage.label} • Compile ${project.compileSdk} / Target ${project.targetSdk} • ${project.files.size} files"
                 else "Create a project to start coding",
               style = MaterialTheme.typography.labelSmall,
               color = glass.primaryNeon,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.clickable(enabled = project != null) {
+                inspectorInitialTab = 1
+                showInspectorDialog = true
+              },
             )
           }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
           IconButton(
-            onClick = { showInspectorDialog = true },
+            onClick = {
+              inspectorInitialTab = 0
+              showInspectorDialog = true
+            },
             modifier = Modifier.testTag("open_inspector_button"),
           ) {
             Icon(Icons.Filled.HealthAndSafety, contentDescription = "Project Tools & Health", tint = glass.secondaryNeon)
@@ -216,7 +271,10 @@ fun StudioEditorScreen(
             Icon(Icons.Filled.AutoAwesome, contentDescription = "AI Code Assist", tint = glass.primaryNeon)
           }
           Button(
-            onClick = onRunBuild,
+            onClick = {
+              flushPendingEdit()
+              onRunBuild()
+            },
             colors = ButtonDefaults.buttonColors(containerColor = glass.primaryNeon, contentColor = glass.onPrimaryAction),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.testTag("run_build_apk_button"),
@@ -231,16 +289,28 @@ fun StudioEditorScreen(
 
     Spacer(Modifier.height(6.dp))
 
-    // Editor Control Bar (Undo, Redo, Find, Fold, Format, Save)
+    // Editor Control Bar (Undo, Redo, Find, Fold, Format, Save, Sync)
     Row(
       modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
       horizontalArrangement = Arrangement.spacedBy(4.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      IconButton(onClick = onUndo, enabled = activeTab?.undoStack?.isNotEmpty() == true) {
+      IconButton(
+        onClick = {
+          flushPendingEdit()
+          onUndo()
+        },
+        enabled = activeTab?.undoStack?.isNotEmpty() == true,
+      ) {
         Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", tint = glass.textPrimary)
       }
-      IconButton(onClick = onRedo, enabled = activeTab?.redoStack?.isNotEmpty() == true) {
+      IconButton(
+        onClick = {
+          flushPendingEdit()
+          onRedo()
+        },
+        enabled = activeTab?.redoStack?.isNotEmpty() == true,
+      ) {
         Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo", tint = glass.textPrimary)
       }
       IconButton(onClick = onToggleFindReplace, modifier = Modifier.testTag("find_replace_button")) {
@@ -255,13 +325,35 @@ fun StudioEditorScreen(
           )
         }
       }
-      IconButton(onClick = onFormat) {
+      IconButton(
+        onClick = {
+          flushPendingEdit()
+          onFormat()
+        },
+      ) {
         Icon(Icons.AutoMirrored.Filled.FormatIndentIncrease, contentDescription = "Format Code", tint = glass.secondaryNeon)
       }
-      OutlinedButton(onClick = onSave, modifier = Modifier.testTag("save_project_button")) {
+      OutlinedButton(
+        onClick = {
+          flushPendingEdit()
+          onSave()
+        },
+        modifier = Modifier.testTag("save_project_button"),
+      ) {
         Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(4.dp))
         Text("Save", style = MaterialTheme.typography.labelMedium)
+      }
+      OutlinedButton(
+        onClick = {
+          flushPendingEdit()
+          onSyncStorage()
+        },
+        modifier = Modifier.testTag("sync_project_folder_button"),
+      ) {
+        Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
+        Spacer(Modifier.width(4.dp))
+        Text("Sync", style = MaterialTheme.typography.labelMedium)
       }
       Spacer(Modifier.weight(1f))
 
@@ -271,7 +363,10 @@ fun StudioEditorScreen(
         Surface(
           color = (if (errors > 0) glass.errorColor else glass.warningColor).copy(alpha = 0.16f),
           shape = RoundedCornerShape(8.dp),
-          modifier = Modifier.clickable { showInspectorDialog = true },
+          modifier = Modifier.clickable {
+            inspectorInitialTab = 0
+            showInspectorDialog = true
+          },
         ) {
           Row(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -339,7 +434,10 @@ fun StudioEditorScreen(
                   if (isSelected) glass.secondaryNeon else glass.textMuted.copy(alpha = 0.25f),
                   RoundedCornerShape(10.dp),
                 )
-                .clickable { onOpenFile(tab.relativePath) },
+                .clickable {
+                  flushPendingEdit()
+                  onOpenFile(tab.relativePath)
+                },
           ) {
             Row(
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -356,7 +454,10 @@ fun StudioEditorScreen(
                   Icons.Filled.Close,
                   contentDescription = "Close tab",
                   tint = glass.textMuted,
-                  modifier = Modifier.size(16.dp).clickable { onCloseTab(tab.relativePath) },
+                  modifier = Modifier.size(16.dp).clickable {
+                    flushPendingEdit()
+                    onCloseTab(tab.relativePath)
+                  },
                 )
               }
             }
@@ -404,21 +505,21 @@ fun StudioEditorScreen(
             val syntaxPalette = remember(prefs.syntaxThemePreset, glass.isDark) {
               SyntaxPalette.forPreset(prefs.syntaxThemePreset, isLightSurface = !glass.isDark)
             }
-            var tfv by remember(activeTab.relativePath) {
-              mutableStateOf(TextFieldValue(activeTab.content, TextRange(activeTab.content.length)))
-            }
-            LaunchedEffect(activeTab.content) {
-              if (tfv.text != activeTab.content) {
-                val safeSel = tfv.selection.start.coerceAtMost(activeTab.content.length)
-                tfv = TextFieldValue(activeTab.content, TextRange(safeSel))
-              }
+
+            var bracketMatch by remember { mutableStateOf<BracketMatchInfo?>(null) }
+            LaunchedEffect(tfv.text, tfv.selection.start) {
+              if (tfv.text.length > 4_000) delay(120L)
+              bracketMatch =
+                withContext(Dispatchers.Default) {
+                  CodeEditorHelpers.findMatchingBracket(tfv.text, tfv.selection.start)
+                }
             }
 
-            val bracketMatch = remember(tfv.text, tfv.selection.start) {
-              CodeEditorHelpers.findMatchingBracket(tfv.text, tfv.selection.start)
-            }
-            val foldableRegions = remember(tfv.text, showCodeFoldingOutline) {
-              if (showCodeFoldingOutline) CodeEditorHelpers.findFoldableRegions(tfv.text) else emptyList()
+            var foldableRegions by remember { mutableStateOf(emptyList<com.example.ui.editor.FoldableRegion>()) }
+            LaunchedEffect(tfv.text, showCodeFoldingOutline) {
+              foldableRegions =
+                if (!showCodeFoldingOutline) emptyList()
+                else withContext(Dispatchers.Default) { CodeEditorHelpers.findFoldableRegions(tfv.text) }
             }
 
             Column(modifier = Modifier.fillMaxSize()) {
@@ -435,10 +536,7 @@ fun StudioEditorScreen(
                       FilterChip(
                         selected = false,
                         onClick = {
-                          val lines = tfv.text.lines()
-                          val offset =
-                            lines.take((reg.startLine - 1).coerceAtLeast(0)).sumOf { it.length + 1 }
-                              .coerceIn(0, tfv.text.length)
+                          val offset = CodeEditorHelpers.offsetForLine(tfv.text, reg.startLine)
                           tfv = tfv.copy(selection = TextRange(offset))
                         },
                         label = {
@@ -462,9 +560,6 @@ fun StudioEditorScreen(
                   prefs = prefs,
                   onValueChange = { next ->
                     tfv = next
-                    if (next.text != activeTab.content) {
-                      onUpdateCode(next.text)
-                    }
                   },
                 )
               }
@@ -476,7 +571,9 @@ fun StudioEditorScreen(
                   horizontalArrangement = Arrangement.SpaceBetween,
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
-                  val cursorLine = tfv.text.substring(0, tfv.selection.start.coerceAtMost(tfv.text.length)).count { it == '\n' } + 1
+                  val cursorLine = remember(tfv.text, tfv.selection.start) {
+                    CodeEditorHelpers.lineNumberAt(tfv.text, tfv.selection.start)
+                  }
                   Text(
                     "Ln $cursorLine • ${lang.label}" +
                       (bracketMatch?.let { " • Match ${it.symbolPair} L${it.openLine}-${it.closeLine}" } ?: ""),
@@ -540,11 +637,16 @@ fun StudioEditorScreen(
       project = project,
       insights = uiState.insightsState,
       snippets = snippets,
+      initialTab = inspectorInitialTab,
+      workspaceFolderLabel = workspaceFolderLabel,
       onSearchProject = onSearchProject,
       onOpenFile = onOpenFile,
       onInsertSnippet = onInsertSnippet,
       onSaveCustomSnippet = onSaveCustomSnippet,
       onApplyIconToProject = onApplyIconToProject,
+      onUpdateProjectSdks = onUpdateProjectSdks,
+      onSyncStorage = onSyncStorage,
+      onPickWorkspaceFolder = onPickWorkspaceFolder,
       onDismiss = { showInspectorDialog = false },
     )
   }
@@ -684,8 +786,15 @@ private fun CodeCanvasEditor(
   val glass = LocalNebulaGlass.current
   val verticalScroll = rememberScrollState()
   val horizontalScroll = rememberScrollState()
-  val lineCount = remember(value.text) { value.text.count { it == '\n' } + 1 }
-  val gutterText = remember(lineCount) { (1..lineCount).joinToString("\n") }
+  val lineCount = remember(value.text) { CodeEditorHelpers.countLines(value.text) }
+  val gutterText = remember(lineCount) {
+    buildString(lineCount * 5) {
+      for (i in 1..lineCount) {
+        if (i > 1) append('\n')
+        append(i)
+      }
+    }
+  }
   val transformation = remember(language, palette) { SyntaxHighlightVisualTransformation(language, palette) }
 
   Row(

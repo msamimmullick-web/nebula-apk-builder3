@@ -104,8 +104,11 @@ object ProjectInsightsEngine {
   /**
    * Computes a deterministic 0-100 project health score from concrete static checks.
    */
-  fun computeHealthReport(project: AndroidProject): ProjectHealthReport {
-    val diagnostics = runLiveDiagnostics(project)
+  fun computeHealthReport(
+    project: AndroidProject,
+    precomputedDiagnostics: List<ProjectDiagnosticItem>? = null,
+  ): ProjectHealthReport {
+    val diagnostics = precomputedDiagnostics ?: runLiveDiagnostics(project)
     val errCount = diagnostics.count { it.severity == DiagnosticSeverity.ERROR }
     val warnCount = diagnostics.count { it.severity == DiagnosticSeverity.WARNING }
 
@@ -144,8 +147,8 @@ object ProjectInsightsEngine {
           weight = 25,
           detail =
             if (!hasSource) "No source files"
-            else if (errCount == 0) "Zero syntax errors ($warnCount warnings)"
-            else "$errCount syntax/XML error(s) found",
+            else if (errCount == 0) "Zero blocking errors ($warnCount warnings)"
+            else "$errCount blocking syntax/XML error(s) found",
         ),
         HealthCheckCriterion(
           label = "SDK Combination Valid",
@@ -176,15 +179,26 @@ object ProjectInsightsEngine {
     )
   }
 
+  private val GRADLE_DEP_REGEX =
+    Regex("""^\s*(implementation|api|compileOnly|runtimeOnly|testImplementation|androidTestImplementation|ksp|kapt)\s*\(?\s*['"]([^'"]+)['"]\s*\)?""")
+  private val PERM_REGEX =
+    Regex("""<uses-permission[^>]*android:name\s*=\s*["']([^"']+)["']""")
+  private val CLASS_SYM_REGEX =
+    Regex("""^\s*(?:public|private|internal|protected|open|abstract|sealed|data|final|\s)*(class|interface|object|enum)\s+([A-Za-z_][A-Za-z0-9_]*)""")
+  private val KT_FUN_SYM_REGEX =
+    Regex("""^\s*(?:suspend\s+|override\s+|private\s+|internal\s+|public\s+)*fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(""")
+  private val JAVA_METHOD_SYM_REGEX =
+    Regex("""^\s*(?:public|private|protected)\s+(?:static\s+)?[A-Za-z0-9_<>\[\]]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(""")
+  private val XML_ID_SYM_REGEX = Regex("""android:id\s*=\s*["']@\+?id/([^"']+)["']""")
+
   fun inspectDependencies(project: AndroidProject): List<GradleDependencyEntry> {
-    val regex =
-      Regex("""^\s*(implementation|api|compileOnly|runtimeOnly|testImplementation|androidTestImplementation|ksp|kapt)\s*\(?\s*['"]([^'"]+)['"]\s*\)?""")
     val out = mutableListOf<GradleDependencyEntry>()
     project.files
       .filter { it.relativePath.endsWith(".gradle") || it.relativePath.endsWith(".gradle.kts") }
       .forEach { file ->
-        file.content.lines().forEachIndexed { idx, line ->
-          regex.find(line)?.let { match ->
+        var idx = 0
+        for (line in file.content.lineSequence()) {
+          GRADLE_DEP_REGEX.find(line)?.let { match ->
             out.add(
               GradleDependencyEntry(
                 configuration = match.groupValues[1],
@@ -194,6 +208,7 @@ object ProjectInsightsEngine {
               ),
             )
           }
+          idx++
         }
       }
     return out
@@ -203,9 +218,7 @@ object ProjectInsightsEngine {
     val manifest =
       project.files.firstOrNull { it.relativePath.endsWith("AndroidManifest.xml") }
         ?: return emptyList()
-    val permRegex =
-      Regex("""<uses-permission[^>]*android:name\s*=\s*["']([^"']+)["']""")
-    return permRegex.findAll(manifest.content)
+    return PERM_REGEX.findAll(manifest.content)
       .map { it.groupValues[1] }
       .distinct()
       .map { perm ->
@@ -229,43 +242,43 @@ object ProjectInsightsEngine {
       else -> "Android system capability: $shortName" to "System"
     }
 
-  fun extractProjectSymbols(project: AndroidProject): List<ProjectSymbol> {
+  fun extractProjectSymbols(project: AndroidProject, maxSymbols: Int = 200): List<ProjectSymbol> {
     val symbols = mutableListOf<ProjectSymbol>()
-    val classRegex =
-      Regex("""^\s*(?:public|private|internal|protected|open|abstract|sealed|data|final|\s)*(class|interface|object|enum)\s+([A-Za-z_][A-Za-z0-9_]*)""")
-    val ktFunRegex =
-      Regex("""^\s*(?:suspend\s+|override\s+|private\s+|internal\s+|public\s+)*fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(""")
-    val javaMethodRegex =
-      Regex("""^\s*(?:public|private|protected)\s+(?:static\s+)?[A-Za-z0-9_<>\[\]]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(""")
-    val xmlIdRegex = Regex("""android:id\s*=\s*["']@\+?id/([^"']+)["']""")
 
     for (file in project.files) {
       if (file.isBinary) continue
+      if (symbols.size >= maxSymbols) break
       when (file.language) {
         FileLanguage.KOTLIN, FileLanguage.JAVA -> {
-          file.content.lines().forEachIndexed { idx, line ->
-            classRegex.find(line)?.let { m ->
+          var idx = 0
+          for (line in file.content.lineSequence()) {
+            if (symbols.size >= maxSymbols) break
+            CLASS_SYM_REGEX.find(line)?.let { m ->
               symbols.add(ProjectSymbol(m.groupValues[2], m.groupValues[1], file.relativePath, idx + 1))
             }
             if (file.language == FileLanguage.KOTLIN) {
-              ktFunRegex.find(line)?.let { m ->
+              KT_FUN_SYM_REGEX.find(line)?.let { m ->
                 symbols.add(ProjectSymbol(m.groupValues[1], "fun", file.relativePath, idx + 1))
               }
             } else {
-              javaMethodRegex.find(line)?.let { m ->
+              JAVA_METHOD_SYM_REGEX.find(line)?.let { m ->
                 val name = m.groupValues[1]
                 if (name !in setOf("if", "for", "while", "switch", "catch")) {
                   symbols.add(ProjectSymbol(name, "method", file.relativePath, idx + 1))
                 }
               }
             }
+            idx++
           }
         }
         FileLanguage.XML -> {
-          file.content.lines().forEachIndexed { idx, line ->
-            xmlIdRegex.find(line)?.let { m ->
+          var idx = 0
+          for (line in file.content.lineSequence()) {
+            if (symbols.size >= maxSymbols) break
+            XML_ID_SYM_REGEX.find(line)?.let { m ->
               symbols.add(ProjectSymbol("@id/${m.groupValues[1]}", "xml-id", file.relativePath, idx + 1))
             }
+            idx++
           }
         }
         else -> Unit
@@ -284,11 +297,13 @@ object ProjectInsightsEngine {
     val hits = mutableListOf<ProjectSearchHit>()
     for (file in project.files) {
       if (file.isBinary) continue
-      file.content.lines().forEachIndexed { idx, line ->
+      var idx = 0
+      for (line in file.content.lineSequence()) {
         if (line.contains(q, ignoreCase = true)) {
           hits.add(ProjectSearchHit(file.relativePath, idx + 1, line.trim().take(160)))
           if (hits.size >= maxHits) return hits
         }
+        idx++
       }
     }
     return hits

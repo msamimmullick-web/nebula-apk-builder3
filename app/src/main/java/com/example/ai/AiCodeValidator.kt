@@ -58,7 +58,13 @@ object AiCodeValidator {
       val diags = ProjectScaffolder.analyzeFile(newFile)
       diags.forEach { d ->
         val msg = "$cleanPath:${d.line}: ${d.message}"
-        if (d.severity == DiagnosticSeverity.ERROR) errors.add(msg) else warnings.add(msg)
+        if (d.severity == DiagnosticSeverity.ERROR &&
+          (newFile.language == FileLanguage.XML || newFile.language == FileLanguage.JSON)
+        ) {
+          errors.add(msg)
+        } else {
+          warnings.add(msg)
+        }
       }
 
       if (newFile.language == FileLanguage.JAVA || newFile.language == FileLanguage.KOTLIN) {
@@ -90,11 +96,6 @@ object AiCodeValidator {
           warnings.add("${ch.relativePath}: references R.layout.$refName which was not found in res/layout/")
         }
       }
-    }
-
-    val health = ProjectInsightsEngine.computeHealthReport(virtualProject)
-    if (health.errorCount > 0 && errors.isEmpty()) {
-      warnings.add("Project diagnostics report ${health.errorCount} total issue(s) after merge.")
     }
 
     return ValidatedChangeReport(

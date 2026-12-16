@@ -170,7 +170,35 @@ object ProjectScaffolder {
       }
     }
 
-    return files
+    if (config.initialFiles.isEmpty()) {
+      return files
+    }
+    val merged = files.associateBy { it.relativePath }.toMutableMap()
+    val hasAiMainActivity =
+      config.initialFiles.any {
+        val norm = it.relativePath.replace('\\', '/').trimStart('/')
+        norm.endsWith("/MainActivity.java") || norm.endsWith("/MainActivity.kt")
+      }
+    if (hasAiMainActivity) {
+      val defaultMainPath =
+        if (config.language == ProgrammingLanguage.KOTLIN) "app/src/main/java/$pkgPath/MainActivity.kt"
+        else "app/src/main/java/$pkgPath/MainActivity.java"
+      val aiMainPaths =
+        config.initialFiles
+          .map { it.relativePath.replace('\\', '/').trimStart('/') }
+          .filter { it.endsWith("/MainActivity.java") || it.endsWith("/MainActivity.kt") }
+          .toSet()
+      if (defaultMainPath !in aiMainPaths) {
+        merged.remove(defaultMainPath)
+      }
+    }
+    for (custom in config.initialFiles) {
+      val cleanRel = custom.relativePath.replace('\\', '/').trimStart('/')
+      if (cleanRel.isNotBlank() && !cleanRel.contains("..")) {
+        merged[cleanRel] = custom.copy(relativePath = cleanRel, isAutoManaged = false)
+      }
+    }
+    return merged.values.sortedBy { it.relativePath }
   }
 
   /**
@@ -246,6 +274,37 @@ object ProjectScaffolder {
     return match?.groupValues?.get(1)
   }
 
+  fun updateProjectGradleSdks(
+    project: AndroidProject,
+    minSdk: Int,
+    compileSdk: Int,
+    targetSdk: Int,
+  ): AndroidProject {
+    val updatedFiles =
+      project.files.map { file ->
+        when (file.relativePath) {
+          "app/build.gradle", "app/build.gradle.kts" -> {
+            var next = file.content
+            next =
+              next.replace(Regex("""(compileSdk\s*=?\s*)\d+"""), "${'$'}1$compileSdk")
+            next =
+              next.replace(Regex("""(minSdk\s*=?\s*)\d+"""), "${'$'}1$minSdk")
+            next =
+              next.replace(Regex("""(targetSdk\s*=?\s*)\d+"""), "${'$'}1$targetSdk")
+            file.copy(content = next)
+          }
+          else -> file
+        }
+      }
+    return project.copy(
+      minSdk = minSdk,
+      compileSdk = compileSdk,
+      targetSdk = targetSdk,
+      files = updatedFiles,
+      updatedAt = System.currentTimeMillis(),
+    )
+  }
+
   fun validateProject(project: AndroidProject): List<String> {
     val errors = mutableListOf<String>()
     if (project.files.isEmpty()) {
@@ -269,18 +328,15 @@ object ProjectScaffolder {
       .filter { it.isError }
       .forEach { errors.add(it.message) }
 
-    for (file in project.files) {
-      if (file.isBinary) continue
-      val diags = analyzeFile(file).filter { it.severity == DiagnosticSeverity.ERROR }
-      for (d in diags.take(3)) {
-        errors.add("${file.relativePath}:${d.line}: ${d.message}")
-      }
-    }
+    // Do NOT abort cloud Gradle builds on heuristic line-level Java/Kotlin checks;
+    // real javac/kotlinc/aapt2 on GitHub Actions performs authoritative compilation & line reporting.
     return errors
   }
 
   fun analyzeFile(file: ProjectFile): List<CodeDiagnostic> {
     if (file.isBinary) return emptyList()
+    // Guard extremely huge text files (>400KB) from heavy full-DOM parsers on keystrokes
+    if (file.content.length > 400_000) return emptyList()
     return when (file.language) {
       FileLanguage.JAVA -> analyzeJava(file.content)
       FileLanguage.KOTLIN -> analyzeKotlin(file.content)
@@ -293,33 +349,34 @@ object ProjectScaffolder {
 
   private fun analyzeJava(source: String): List<CodeDiagnostic> {
     val diagnostics = mutableListOf<CodeDiagnostic>()
-    val lines = source.lines()
-    if (source.isNotBlank() && !Regex("""^\s*package\s+[a-zA-Z0-9_.]+\s*;""", RegexOption.MULTILINE).containsMatchIn(source)) {
+    if (source.isNotBlank() && !PACKAGE_JAVA_REGEX.containsMatchIn(source)) {
       diagnostics.add(CodeDiagnostic(1, "Missing package declaration", DiagnosticSeverity.WARNING))
     }
     diagnostics.addAll(analyzeBraces(source))
 
+    // Lightweight check ONLY for obviously broken package/import lines (never multi-line return/throw expressions)
+    var lineNo = 0
     var inBlockComment = false
-    lines.forEachIndexed { idx, rawLine ->
+    for (rawLine in source.lineSequence()) {
+      lineNo++
+      if (diagnostics.size >= 30) break
       val line = rawLine.trim()
       if (line.startsWith("/*")) inBlockComment = true
       if (inBlockComment) {
         if (line.contains("*/")) inBlockComment = false
-        return@forEachIndexed
+        continue
       }
       if (line.isEmpty() || line.startsWith("//") || line.startsWith("@") || line.startsWith("*")) {
-        return@forEachIndexed
+        continue
       }
       val stripped = line.substringBefore("//").trim()
-      val needsSemi =
-        (stripped.startsWith("import ") ||
-          stripped.startsWith("package ") ||
-          stripped.startsWith("return ") ||
-          stripped.startsWith("throw ")) &&
-          !stripped.endsWith(";") &&
-          !stripped.endsWith("{")
-      if (needsSemi) {
-        diagnostics.add(CodeDiagnostic(idx + 1, "Expected ';' at end of statement", DiagnosticSeverity.ERROR))
+      if ((stripped.startsWith("import ") || stripped.startsWith("package ")) &&
+        !stripped.endsWith(";") &&
+        !stripped.endsWith(".")
+      ) {
+        diagnostics.add(
+          CodeDiagnostic(lineNo, "Check statement terminator ';'", DiagnosticSeverity.WARNING),
+        )
       }
     }
     return diagnostics
@@ -327,7 +384,7 @@ object ProjectScaffolder {
 
   private fun analyzeKotlin(source: String): List<CodeDiagnostic> {
     val diagnostics = mutableListOf<CodeDiagnostic>()
-    if (source.isNotBlank() && !Regex("""^\s*package\s+[a-zA-Z0-9_.]+""", RegexOption.MULTILINE).containsMatchIn(source)) {
+    if (source.isNotBlank() && !PACKAGE_KT_REGEX.containsMatchIn(source)) {
       diagnostics.add(CodeDiagnostic(1, "Missing Kotlin package header", DiagnosticSeverity.WARNING))
     }
     diagnostics.addAll(analyzeBraces(source))
@@ -358,7 +415,7 @@ object ProjectScaffolder {
       }
       emptyList()
     } catch (e: Exception) {
-      val lineMatch = Regex("""line[:\s#]+(\d+)""", RegexOption.IGNORE_CASE).find(e.message.orEmpty())
+      val lineMatch = XML_LINE_REGEX.find(e.message.orEmpty())
       val line = lineMatch?.groupValues?.get(1)?.toIntOrNull() ?: 1
       listOf(CodeDiagnostic(line, e.message?.substringBefore("\n") ?: "Malformed XML", DiagnosticSeverity.ERROR))
     }
@@ -369,16 +426,25 @@ object ProjectScaffolder {
     val stack = ArrayDeque<Pair<Char, Int>>()
     var line = 1
     var inString = false
+    var inTextBlock = false
     var inChar = false
     var inLineComment = false
     var inBlockComment = false
     var i = 0
-    while (i < source.length) {
+    val len = source.length
+    while (i < len) {
       val c = source[i]
-      val next = source.getOrNull(i + 1)
+      val next = if (i + 1 < len) source[i + 1] else '\u0000'
       if (c == '\n') {
         line++
         inLineComment = false
+        // Single-line string literals don't span newlines unless text block
+        if (inString && !inTextBlock) {
+          inString = false
+        }
+        if (inChar) {
+          inChar = false
+        }
         i++
         continue
       }
@@ -395,7 +461,7 @@ object ProjectScaffolder {
         }
         continue
       }
-      if (!inString && !inChar) {
+      if (!inString && !inTextBlock && !inChar) {
         if (c == '/' && next == '/') {
           inLineComment = true
           i += 2
@@ -406,10 +472,27 @@ object ProjectScaffolder {
           i += 2
           continue
         }
+        if (c == '"' && next == '"' && i + 2 < len && source[i + 2] == '"') {
+          inTextBlock = true
+          i += 3
+          continue
+        }
+      } else if (inTextBlock) {
+        if (c == '"' && next == '"' && i + 2 < len && source[i + 2] == '"' &&
+          (i == 0 || source[i - 1] != '\\')
+        ) {
+          inTextBlock = false
+          i += 3
+          continue
+        }
+        i++
+        continue
       }
-      if (c == '"' && !inChar && source.getOrNull(i - 1) != '\\') {
+
+      val isEscaped = isCharEscaped(source, i)
+      if (c == '"' && !inChar && !isEscaped) {
         inString = !inString
-      } else if (c == '\'' && !inString && source.getOrNull(i - 1) != '\\') {
+      } else if (c == '\'' && !inString && !isEscaped) {
         inChar = !inChar
       } else if (!inString && !inChar) {
         when (c) {
@@ -422,7 +505,9 @@ object ProjectScaffolder {
                 else -> '['
               }
             if (stack.isEmpty() || stack.last().first != expected) {
-              diagnostics.add(CodeDiagnostic(line, "Unmatched '$c'", DiagnosticSeverity.ERROR))
+              if (diagnostics.size < 25) {
+                diagnostics.add(CodeDiagnostic(line, "Unmatched '$c'", DiagnosticSeverity.WARNING))
+              }
             } else {
               stack.removeLast()
             }
@@ -432,10 +517,25 @@ object ProjectScaffolder {
       i++
     }
     for ((ch, openLine) in stack) {
-      diagnostics.add(CodeDiagnostic(openLine, "Unclosed '$ch'", DiagnosticSeverity.ERROR))
+      if (diagnostics.size >= 25) break
+      diagnostics.add(CodeDiagnostic(openLine, "Unclosed '$ch'", DiagnosticSeverity.WARNING))
     }
     return diagnostics
   }
+
+  private fun isCharEscaped(source: String, index: Int): Boolean {
+    var backslashes = 0
+    var p = index - 1
+    while (p >= 0 && source[p] == '\\') {
+      backslashes++
+      p--
+    }
+    return backslashes % 2 == 1
+  }
+
+  private val PACKAGE_JAVA_REGEX = Regex("""^\s*package\s+[a-zA-Z_][a-zA-Z0-9_.]*\s*;""", RegexOption.MULTILINE)
+  private val PACKAGE_KT_REGEX = Regex("""^\s*package\s+[a-zA-Z_][a-zA-Z0-9_.]*""", RegexOption.MULTILINE)
+  private val XML_LINE_REGEX = Regex("""line[:\s#]+(\d+)""", RegexOption.IGNORE_CASE)
 
   fun formatCode(content: String, language: FileLanguage, tabSize: Int = 4): String {
     val indentUnit = " ".repeat(tabSize)

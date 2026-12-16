@@ -3,6 +3,7 @@ package com.example.viewmodel
 import com.example.ai.AiAutoDiscoveryResult
 import com.example.ai.AiCodingAction
 import com.example.ai.AiCodingResult
+import com.example.ai.AiProjectBlueprint
 import com.example.ai.DiscoveredAiModel
 import com.example.ai.DiscoveredGeminiModel
 import com.example.ai.ProposedFileChange
@@ -124,7 +125,14 @@ data class ProjectInsightsState(
 data class SdkCatalogState(
   val platforms: List<AndroidSdkPlatform> = SdkCatalogRepository.baselineSdkCatalog(),
   val isRefreshing: Boolean = false,
-  val lastUpdatedNotice: String = "Offline SDK baseline loaded (API 21–36)",
+  val lastUpdatedNotice: String = "Offline SDK baseline loaded (API 21–37)",
+)
+
+data class AiProjectDraftState(
+  val isGenerating: Boolean = false,
+  val statusMessage: String = "",
+  val errorMessage: String? = null,
+  val blueprint: AiProjectBlueprint? = null,
 )
 
 data class IdeUiState(
@@ -145,6 +153,7 @@ data class IdeUiState(
   val aiState: AiAssistantState = AiAssistantState(),
   val insightsState: ProjectInsightsState = ProjectInsightsState(),
   val sdkCatalogState: SdkCatalogState = SdkCatalogState(),
+  val aiProjectDraftState: AiProjectDraftState = AiProjectDraftState(),
   val voiceAvailableVoices: List<VoiceOption> = emptyList(),
   val isVoiceSpeaking: Boolean = false,
   val lastPreAiFilesSnapshot: List<ProjectFile>? = null,

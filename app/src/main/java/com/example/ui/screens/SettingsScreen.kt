@@ -114,6 +114,9 @@ fun SettingsScreen(
   onClearReleaseSigning: () -> Unit,
   onClearVaultSecrets: () -> Unit,
   onShowMessage: (String) -> Unit,
+  workspaceFolderLabel: String = "",
+  onPickWorkspaceFolder: () -> Unit = {},
+  onClearWorkspaceFolder: () -> Unit = {},
 ) {
   val glass = LocalNebulaGlass.current
   val context = LocalContext.current
@@ -453,6 +456,29 @@ fun SettingsScreen(
               style = MaterialTheme.typography.labelSmall,
               color = glass.textMuted,
             )
+          }
+          val appExternalPath = context.getExternalFilesDir("NebulaProjects")?.absolutePath ?: "Android/data/NebulaProjects"
+          Text(
+            "Projects Root: $appExternalPath",
+            style = MaterialTheme.typography.labelSmall,
+            color = glass.secondaryNeon,
+          )
+          if (workspaceFolderLabel.isNotBlank()) {
+            Text(
+              "Phone Shared Sync Folder: $workspaceFolderLabel",
+              style = MaterialTheme.typography.labelSmall,
+              color = NeonGreen,
+            )
+          }
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onPickWorkspaceFolder) {
+              Text(if (workspaceFolderLabel.isBlank()) "Link Phone Folder" else "Change Phone Folder")
+            }
+            if (workspaceFolderLabel.isNotBlank()) {
+              TextButton(onClick = onClearWorkspaceFolder) {
+                Text("Unlink")
+              }
+            }
           }
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(

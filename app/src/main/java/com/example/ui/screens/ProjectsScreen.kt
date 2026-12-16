@@ -42,6 +42,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,16 +51,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.db.BuildPresetEntity
 import com.example.data.db.ProjectBackupEntity
 import com.example.project.GeneratedIconResources
+import com.example.project.ProgrammingLanguage
 import com.example.project.ProjectCreationConfig
 import com.example.project.ProjectSummary
 import com.example.ui.components.GlassSurfaceCard
 import com.example.ui.components.ProjectIconThumbnail
 import com.example.ui.theme.LocalNebulaGlass
+import com.example.viewmodel.AiProjectDraftState
 import com.example.viewmodel.SdkCatalogState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.InputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
@@ -86,6 +92,12 @@ fun ProjectsScreen(
   onRestoreBackup: (ProjectBackupEntity) -> Unit,
   onImportZip: (String, InputStream) -> Unit,
   onExportActiveZip: (OutputStream) -> Unit,
+  hasAiKey: Boolean = false,
+  aiProjectDraftState: AiProjectDraftState = AiProjectDraftState(),
+  workspaceFolderLabel: String = "",
+  onPickWorkspaceFolder: () -> Unit = {},
+  onGenerateAiProjectBlueprint: (String, ProgrammingLanguage, Int, Int, Int) -> Unit = { _, _, _, _, _ -> },
+  onClearAiProjectDraft: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val glass = LocalNebulaGlass.current
@@ -190,13 +202,34 @@ fun ProjectsScreen(
             singleLine = true,
             modifier = Modifier.fillMaxWidth().testTag("project_search_input"),
           )
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(
+              text =
+                if (workspaceFolderLabel.isNotBlank()) "Phone Folder Sync: $workspaceFolderLabel"
+                else "Per-project folder: Android/data/NebulaProjects",
+              style = MaterialTheme.typography.labelSmall,
+              color = glass.secondaryNeon,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onPickWorkspaceFolder, modifier = Modifier.testTag("pick_workspace_folder_button")) {
+              Text("Pick Phone Folder", style = MaterialTheme.typography.labelSmall)
+            }
+          }
         }
       }
     }
 
     items(filtered, key = { it.id }) { proj ->
       val isActive = proj.id == activeProjectId
-      val iconBytes = remember(proj.id, proj.updatedAt) { onLoadProjectIconPreview(proj.id) }
+      val iconBytes by produceState<ByteArray?>(initialValue = null, key1 = proj.id, key2 = proj.updatedAt) {
+        value = withContext(Dispatchers.IO) { onLoadProjectIconPreview(proj.id) }
+      }
       GlassSurfaceCard(
         modifier = Modifier.fillMaxWidth().testTag("project_card_${proj.name}"),
         accentBorder = if (isActive) glass.primaryNeon else null,
@@ -234,9 +267,12 @@ fun ProjectsScreen(
 
           Text(
             "Updated ${SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(proj.updatedAt))}" +
-              if (proj.hasCustomIcon) " • Custom App Icon" else "",
+              (if (proj.folderName.isNotBlank()) " • Folder: ${proj.folderName}" else "") +
+              if (proj.hasCustomIcon) " • Custom Icon" else "",
             style = MaterialTheme.typography.labelSmall,
             color = glass.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
 
           Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -268,11 +304,21 @@ fun ProjectsScreen(
       sdkCatalogState = sdkCatalogState,
       presets = presets,
       onRefreshSdkCatalog = onRefreshSdkCatalog,
-      onDismiss = { showCreateDialog = false },
+      onDismiss = {
+        showCreateDialog = false
+        onClearAiProjectDraft()
+      },
       onCreateConfiguredProject = { cfg, icon ->
         showCreateDialog = false
+        onClearAiProjectDraft()
         onCreateConfiguredProject(cfg, icon)
       },
+      hasAiKey = hasAiKey,
+      aiProjectDraftState = aiProjectDraftState,
+      workspaceFolderLabel = workspaceFolderLabel,
+      onPickWorkspaceFolder = onPickWorkspaceFolder,
+      onGenerateAiBlueprint = onGenerateAiProjectBlueprint,
+      onClearAiBlueprint = onClearAiProjectDraft,
     )
   }
 

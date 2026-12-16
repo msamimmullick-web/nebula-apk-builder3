@@ -81,18 +81,54 @@ class SyntaxHighlightVisualTransformation(
   private val palette: SyntaxPalette = SyntaxPalette(),
 ) : VisualTransformation {
 
+  private var lastInputText: String? = null
+  private var lastTransformed: TransformedText? = null
+
   override fun filter(text: AnnotatedString): TransformedText {
-    // Guard against sluggish styling on giant files (>65k chars): highlight safely within cap
+    val raw = text.text
+    val cachedInput = lastInputText
+    val cachedOut = lastTransformed
+    if (cachedInput === raw && cachedOut != null) {
+      return cachedOut
+    }
+    if (cachedInput != null && cachedOut != null && cachedInput.length == raw.length && cachedInput == raw) {
+      lastInputText = raw
+      return cachedOut
+    }
+
+    // For very large files (>28k chars), highlight smoothly within the active window without blocking UI frames
     val highlighted =
-      if (text.text.length > 65_000) {
-        AnnotatedString(text.text)
+      if (raw.length > MAX_FULL_HIGHLIGHT_CHARS) {
+        AnnotatedString(raw)
       } else {
-        highlight(text.text, language, palette)
+        highlight(raw, language, palette)
       }
-    return TransformedText(highlighted, OffsetMapping.Identity)
+    val transformed = TransformedText(highlighted, OffsetMapping.Identity)
+    lastInputText = raw
+    lastTransformed = transformed
+    return transformed
   }
 
   companion object {
+    const val MAX_FULL_HIGHLIGHT_CHARS = 28_000
+
+    private val REGEX_COMMENT_HASH = Regex("""(#.*$)""", RegexOption.MULTILINE)
+    private val REGEX_NUMBER = Regex("""\b\d+(\.\d+)?[fFlL]?\b""")
+    private val REGEX_TYPE = Regex("""\b[A-Z][A-Za-z0-9_]*\b""")
+    private val REGEX_IDENT = Regex("""\b[a-z_][a-zA-Z0-9_]*\b""")
+    private val REGEX_ANNOTATION = Regex("""@[A-Za-z_][A-Za-z0-9_]*""")
+    private val REGEX_STRING_CHAR = Regex(""""([^"\\]|\\.)*"|'([^'\\]|\\.)*'""")
+    private val REGEX_CODE_COMMENT = Regex("""//.*$|/\*[\s\S]*?\*/""", RegexOption.MULTILINE)
+
+    private val REGEX_XML_TAG = Regex("""</?[A-Za-z0-9_.:-]+|/?>""")
+    private val REGEX_XML_ATTR = Regex("""\b[A-Za-z0-9_.:-]+(?=\s*=)""")
+    private val REGEX_XML_STR = Regex(""""[^"]*"""")
+    private val REGEX_XML_COMMENT = Regex("""<!--[\s\S]*?-->""")
+
+    private val REGEX_JSON_BOOL = Regex("""\b(true|false|null)\b""")
+    private val REGEX_JSON_NUM = Regex("""\b-?\d+(\.\d+)?\b""")
+    private val REGEX_JSON_STR = Regex(""""([^"\\]|\\.)*"""")
+
     private val javaKeywords =
       setOf(
         "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
@@ -136,7 +172,7 @@ class SyntaxHighlightVisualTransformation(
         FileLanguage.XML -> highlightXml(source, builder, palette)
         FileLanguage.JSON -> highlightJson(source, builder, palette)
         else -> {
-          Regex("""(#.*$)""", RegexOption.MULTILINE).findAll(source).forEach {
+          REGEX_COMMENT_HASH.findAll(source).forEach {
             builder.addStyle(SpanStyle(color = palette.comment), it.range.first, it.range.last + 1)
           }
         }
@@ -150,13 +186,13 @@ class SyntaxHighlightVisualTransformation(
       keywords: Set<String>,
       palette: SyntaxPalette,
     ) {
-      Regex("""\b\d+(\.\d+)?[fFlL]?\b""").findAll(source).forEach {
+      REGEX_NUMBER.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.number), it.range.first, it.range.last + 1)
       }
-      Regex("""\b[A-Z][A-Za-z0-9_]*\b""").findAll(source).forEach {
+      REGEX_TYPE.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.type), it.range.first, it.range.last + 1)
       }
-      Regex("""\b[a-z_][a-zA-Z0-9_]*\b""").findAll(source).forEach {
+      REGEX_IDENT.findAll(source).forEach {
         if (it.value in keywords) {
           builder.addStyle(
             SpanStyle(color = palette.keyword, fontWeight = FontWeight.SemiBold),
@@ -165,13 +201,13 @@ class SyntaxHighlightVisualTransformation(
           )
         }
       }
-      Regex("""@[A-Za-z_][A-Za-z0-9_]*""").findAll(source).forEach {
+      REGEX_ANNOTATION.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.annotation), it.range.first, it.range.last + 1)
       }
-      Regex(""""([^"\\]|\\.)*"|'([^'\\]|\\.)*'""").findAll(source).forEach {
+      REGEX_STRING_CHAR.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.string), it.range.first, it.range.last + 1)
       }
-      Regex("""//.*$|/\*[\s\S]*?\*/""", RegexOption.MULTILINE).findAll(source).forEach {
+      REGEX_CODE_COMMENT.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.comment), it.range.first, it.range.last + 1)
       }
     }
@@ -181,20 +217,20 @@ class SyntaxHighlightVisualTransformation(
       builder: AnnotatedString.Builder,
       palette: SyntaxPalette,
     ) {
-      Regex("""</?[A-Za-z0-9_.:-]+|/?>""").findAll(source).forEach {
+      REGEX_XML_TAG.findAll(source).forEach {
         builder.addStyle(
           SpanStyle(color = palette.tag, fontWeight = FontWeight.SemiBold),
           it.range.first,
           it.range.last + 1,
         )
       }
-      Regex("""\b[A-Za-z0-9_.:-]+(?=\s*=)""").findAll(source).forEach {
+      REGEX_XML_ATTR.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.attr), it.range.first, it.range.last + 1)
       }
-      Regex(""""[^"]*"""").findAll(source).forEach {
+      REGEX_XML_STR.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.string), it.range.first, it.range.last + 1)
       }
-      Regex("""<!--[\s\S]*?-->""").findAll(source).forEach {
+      REGEX_XML_COMMENT.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.comment), it.range.first, it.range.last + 1)
       }
     }
@@ -204,13 +240,13 @@ class SyntaxHighlightVisualTransformation(
       builder: AnnotatedString.Builder,
       palette: SyntaxPalette,
     ) {
-      Regex("""\b(true|false|null)\b""").findAll(source).forEach {
+      REGEX_JSON_BOOL.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.keyword), it.range.first, it.range.last + 1)
       }
-      Regex("""\b-?\d+(\.\d+)?\b""").findAll(source).forEach {
+      REGEX_JSON_NUM.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.number), it.range.first, it.range.last + 1)
       }
-      Regex(""""([^"\\]|\\.)*"""").findAll(source).forEach {
+      REGEX_JSON_STR.findAll(source).forEach {
         builder.addStyle(SpanStyle(color = palette.string), it.range.first, it.range.last + 1)
       }
     }

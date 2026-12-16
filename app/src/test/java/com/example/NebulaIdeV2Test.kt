@@ -542,4 +542,205 @@ class NebulaIdeV2Test {
         server.stop(0)
       }
     }
+
+  @Test
+  fun `huge 6000-line Java MainActivity validates without false semicolon errors and multi-line return chains pass`() {
+    val hugeBody =
+      buildString {
+        appendLine("package com.samim.aiteacherpro;")
+        appendLine()
+        appendLine("import android.app.Activity;")
+        appendLine("import android.os.Bundle;")
+        appendLine("import android.widget.TextView;")
+        appendLine()
+        appendLine("public class MainActivity extends Activity {")
+        appendLine("    private String buildGreeting() {")
+        appendLine("        return new StringBuilder()")
+        appendLine("            .append(\"Hello\")")
+        appendLine("            .append(\" World\")")
+        appendLine("            .toString();")
+        appendLine("    }")
+        appendLine("    @Override protected void onCreate(Bundle savedInstanceState) {")
+        appendLine("        super.onCreate(savedInstanceState);")
+        for (i in 1..6000) {
+          appendLine("        String item$i = \"entry-$i\";")
+        }
+        appendLine("        TextView tv = new TextView(this);")
+        appendLine("        tv.setText(buildGreeting());")
+        appendLine("        setContentView(tv);")
+        appendLine("    }")
+        appendLine("}")
+      }
+
+    val javaFile = ProjectFile("app/src/main/java/com/samim/aiteacherpro/MainActivity.java", hugeBody)
+    val diagnostics = ProjectScaffolder.analyzeFile(javaFile)
+    assertFalse(
+      diagnostics.any {
+        it.message.contains("Expected ';'") ||
+          it.severity == com.example.project.DiagnosticSeverity.ERROR
+      },
+    )
+
+    val project =
+      com.example.project.AndroidProject(
+        id = "huge-java",
+        name = "AiTeacherPro",
+        packageName = "com.samim.aiteacherpro",
+        mode = ProjectMode.FULL_PROJECT,
+        programmingLanguage = ProgrammingLanguage.JAVA,
+        files =
+          ProjectScaffolder.createProjectFiles(
+            ProjectCreationConfig(
+              name = "AiTeacherPro",
+              packageName = "com.samim.aiteacherpro",
+              applicationId = "com.samim.aiteacherpro",
+              language = ProgrammingLanguage.JAVA,
+              initialFiles = listOf(javaFile),
+            ),
+          ),
+      )
+    val blockers = ProjectScaffolder.validateProject(project)
+    assertTrue("Expected zero validation blockers for valid 6000-line Java project, got: $blockers", blockers.isEmpty())
+    assertTrue(CodeEditorHelpers.countLines(hugeBody) >= 6015)
+  }
+
+  @Test
+  fun `dedicated phone storage folder mirrors project files and syncs external modifications two-way`() =
+    runBlocking {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val repo = ProjectRepository(context)
+      val project =
+        repo.createProject(
+          ProjectCreationConfig(
+            name = "External Sync Demo",
+            packageName = "com.demo.extsync",
+            applicationId = "com.demo.extsync",
+            language = ProgrammingLanguage.JAVA,
+          ),
+        )
+
+      assertTrue(project.folderName.isNotBlank())
+      val dedicatedDir = java.io.File(repo.externalProjectsRootDir, project.folderName)
+      assertTrue(dedicatedDir.exists() && dedicatedDir.isDirectory)
+
+      val extMain = java.io.File(dedicatedDir, "app/src/main/java/com/demo/extsync/MainActivity.java")
+      assertTrue(extMain.exists())
+
+      // Simulate external edit in phone storage with newer timestamp (> project.updatedAt + 1000ms)
+      val modifiedContent = extMain.readText() + "\n// Modified externally on storage\n"
+      extMain.writeText(modifiedContent)
+      val futureTs = project.updatedAt + 5_000L
+      extMain.setLastModified(futureTs)
+
+      // Add a new helper file externally as well
+      val extExtra = java.io.File(dedicatedDir, "app/src/main/java/com/demo/extsync/ExtraHelper.java")
+      extExtra.parentFile?.mkdirs()
+      extExtra.writeText("package com.demo.extsync;\npublic class ExtraHelper {}\n")
+      extExtra.setLastModified(futureTs)
+
+      val syncRes = repo.syncProjectWithExternalStorage(project)
+      assertTrue(syncRes.updatedCount >= 1)
+      assertTrue(syncRes.addedCount >= 1)
+      val syncedMain =
+        syncRes.project.files.first { it.relativePath == "app/src/main/java/com/demo/extsync/MainActivity.java" }
+      assertTrue(syncedMain.content.contains("Modified externally on storage"))
+      assertTrue(
+        syncRes.project.files.any { it.relativePath == "app/src/main/java/com/demo/extsync/ExtraHelper.java" },
+      )
+    }
+
+  @Test
+  fun `custom compileSdk 38 updates Gradle config cleanly and passes project validation`() {
+    val baseConfig =
+      ProjectCreationConfig(
+        name = "CustomSdkApp",
+        packageName = "com.demo.customsdk",
+        applicationId = "com.demo.customsdk",
+        language = ProgrammingLanguage.KOTLIN,
+        minSdk = 24,
+        compileSdk = 36,
+        targetSdk = 36,
+      )
+    val initialProject =
+      com.example.project.AndroidProject(
+        id = "sdk-test",
+        name = baseConfig.name,
+        packageName = baseConfig.packageName,
+        mode = ProjectMode.FULL_PROJECT,
+        minSdk = 24,
+        compileSdk = 36,
+        targetSdk = 36,
+        files = ProjectScaffolder.createProjectFiles(baseConfig),
+      )
+
+    val upgraded = ProjectScaffolder.updateProjectGradleSdks(initialProject, minSdk = 26, compileSdk = 38, targetSdk = 37)
+    assertEquals(38, upgraded.compileSdk)
+    assertEquals(37, upgraded.targetSdk)
+    assertEquals(26, upgraded.minSdk)
+
+    val gradleContent = upgraded.files.first { it.relativePath == "app/build.gradle" }.content
+    assertTrue(gradleContent.contains("compileSdk 38"))
+    assertTrue(gradleContent.contains("targetSdk 37"))
+    assertTrue(gradleContent.contains("minSdk 26"))
+    assertTrue(ProjectScaffolder.validateProject(upgraded).isEmpty())
+  }
+
+  @Test
+  fun `ai smart project architect parses blueprint json and scaffolds custom initialFiles`() =
+    runBlocking {
+      val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+      server.createContext("/v1beta/models/gemini-2.5-pro:streamGenerateContent") { ex ->
+        val payload =
+          """
+          data: {"candidates":[{"content":{"parts":[{"text":"{\"name\":\"ExpenseBuddy\",\"packageName\":\"com.samim.expensebuddy\",\"language\":\"JAVA\",\"template\":\"JAVA_APP\",\"description\":\"Track daily expenses cleanly\",\"minSdk\":24,\"compileSdk\":37,\"targetSdk\":36,\"summary\":\"Created Java MainActivity and layout\",\"files\":[{\"path\":\"app/src/main/java/com/samim/expensebuddy/MainActivity.java\",\"content\":\"package com.samim.expensebuddy;\nimport android.app.Activity;\nimport android.os.Bundle;\npublic class MainActivity extends Activity { @Override protected void onCreate(Bundle b){ super.onCreate(b); } }\"}]}"}]}}]}
+          
+          """.trimIndent().toByteArray()
+        ex.responseHeaders.add("Content-Type", "text/event-stream")
+        ex.sendResponseHeaders(200, payload.size.toLong())
+        ex.responseBody.use { it.write(payload) }
+      }
+      server.start()
+      try {
+        val base = "http://127.0.0.1:${server.address.port}"
+        val client = AiProviderClient(geminiBaseUrl = "$base/v1beta")
+        val engine = GeminiCodingEngine(com.example.ai.GeminiApiClient(), client)
+        val blueprint =
+          engine.generateSmartProjectBlueprint(
+            provider = AiProviderKind.GOOGLE_GEMINI,
+            apiKey = "AIzaTestKey",
+            candidateModelIds = listOf("gemini-2.5-pro"),
+            customBaseUrl = "",
+            ideaPrompt = "Build a fast offline expense tracker in Java",
+            preferredLanguage = ProgrammingLanguage.JAVA,
+            minSdk = 24,
+            compileSdk = 37,
+            targetSdk = 36,
+          ).getOrThrow()
+
+        assertEquals("ExpenseBuddy", blueprint.name)
+        assertEquals("com.samim.expensebuddy", blueprint.packageName)
+        assertEquals(ProgrammingLanguage.JAVA, blueprint.language)
+        assertEquals(37, blueprint.compileSdk)
+        assertEquals(1, blueprint.initialFiles.size)
+
+        val scaffolded =
+          ProjectScaffolder.createProjectFiles(
+            ProjectCreationConfig(
+              name = blueprint.name,
+              packageName = blueprint.packageName,
+              applicationId = blueprint.applicationId,
+              language = blueprint.language,
+              template = blueprint.template,
+              minSdk = blueprint.minSdk,
+              compileSdk = blueprint.compileSdk,
+              targetSdk = blueprint.targetSdk,
+              initialFiles = blueprint.initialFiles,
+            ),
+          )
+        val mainJava = scaffolded.first { it.relativePath == "app/src/main/java/com/samim/expensebuddy/MainActivity.java" }
+        assertTrue(mainJava.content.contains("package com.samim.expensebuddy;"))
+      } finally {
+        server.stop(0)
+      }
+    }
 }

@@ -1,5 +1,8 @@
 package com.example.ai
 
+import com.example.project.ProgrammingLanguage
+import com.example.project.ProjectFile
+import com.example.project.ProjectTemplate
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -177,4 +180,19 @@ data class AiCodingResult(
   val promptTokens: Int = 0,
   val outputTokens: Int = 0,
   val validationReport: ValidatedChangeReport? = null,
+)
+
+data class AiProjectBlueprint(
+  val name: String,
+  val packageName: String,
+  val applicationId: String,
+  val language: ProgrammingLanguage,
+  val template: ProjectTemplate,
+  val description: String,
+  val minSdk: Int,
+  val compileSdk: Int,
+  val targetSdk: Int,
+  val summary: String,
+  val initialFiles: List<ProjectFile>,
+  val modelUsed: String,
 )

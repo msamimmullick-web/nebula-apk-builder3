@@ -38,6 +38,7 @@ import com.example.project.AndroidProject
 import com.example.project.FileLanguage
 import com.example.project.GeneratedIconResources
 import com.example.project.LauncherIconGenerator
+import com.example.project.ProgrammingLanguage
 import com.example.project.ProjectCreationConfig
 import com.example.project.ProjectFile
 import com.example.project.ProjectInsightsEngine
@@ -52,6 +53,7 @@ import com.example.security.GitHubConfig
 import com.example.security.GitHubPublicStatus
 import com.example.security.ReleaseSigningConfig
 import com.example.security.SecureVaultRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +64,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -131,6 +134,8 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   private var buildMonitorJob: Job? = null
   private var aiCodingJob: Job? = null
   private var autoSaveJob: Job? = null
+  private var diagnosticsJob: Job? = null
+  private var insightsJob: Job? = null
 
   init {
     bootstrapApp()
@@ -190,17 +195,20 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         prefs.activeProjectId.takeIf { id -> summaries.any { it.id == id } }
           ?: summaries.firstOrNull()?.id
 
+      val workspaceUri = prefs.externalWorkspaceTreeUri.ifBlank { null }
       val loadedProject =
         if (targetId != null) {
-          projectRepo.openProject(targetId)
+          projectRepo.openProject(targetId, workspaceTreeUri = workspaceUri)
         } else {
           projectRepo.createProject(
-            ProjectCreationConfig(
-              name = "HelloNebula",
-              packageName = "com.nebula.hello",
-              applicationId = "com.nebula.hello",
-              mode = ProjectMode.FULL_PROJECT,
-            ),
+            config =
+              ProjectCreationConfig(
+                name = "HelloNebula",
+                packageName = "com.nebula.hello",
+                applicationId = "com.nebula.hello",
+                mode = ProjectMode.FULL_PROJECT,
+              ),
+            workspaceTreeUri = workspaceUri,
           )
         }
       loadedProject?.let { openProjectInEditor(it) }
@@ -306,10 +314,11 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   ) {
     viewModelScope.launch {
       saveActiveProjectIfDirty()
-      val created = projectRepo.createProject(config, iconResources)
+      val workspaceUri = preferences.value.externalWorkspaceTreeUri.ifBlank { null }
+      val created = projectRepo.createProject(config, iconResources, workspaceTreeUri = workspaceUri)
       openProjectInEditor(created)
       showMessage(
-        "Created ${created.name} (${created.programmingLanguage.label}, Target API ${created.targetSdk})",
+        "Created ${created.name} (${created.programmingLanguage.label}, Compile ${created.compileSdk}, Folder ${created.folderName})",
       )
     }
   }
@@ -317,8 +326,8 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   fun applyIconToActiveProject(iconResources: GeneratedIconResources) {
     viewModelScope.launch {
       val current = _uiState.value.activeProject ?: return@launch
-      val updated = projectRepo.applyIconToProject(current, iconResources)
-      projectRepo.saveProject(updated)
+      val updated = withContext(Dispatchers.Default) { projectRepo.applyIconToProject(current, iconResources) }
+      projectRepo.saveProject(updated, preferences.value.externalWorkspaceTreeUri.ifBlank { null })
       _uiState.update { it.copy(activeProject = updated) }
       refreshInsights(updated)
       showMessage("Updated launcher & adaptive mipmap icons for ${updated.name}")
@@ -328,7 +337,8 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   fun openProject(projectId: String) {
     viewModelScope.launch {
       saveActiveProjectIfDirty()
-      val project = projectRepo.openProject(projectId) ?: return@launch
+      val workspaceUri = preferences.value.externalWorkspaceTreeUri.ifBlank { null }
+      val project = projectRepo.openProject(projectId, workspaceTreeUri = workspaceUri) ?: return@launch
       openProjectInEditor(project)
       showMessage("Opened ${project.name}")
     }
@@ -342,11 +352,12 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       } ?: project.files.firstOrNull { !it.isBinary }
     val tabs =
       if (defaultFile != null) {
+        val initialDiags = withContext(Dispatchers.Default) { ProjectScaffolder.analyzeFile(defaultFile) }
         listOf(
           EditorTabState(
             relativePath = defaultFile.relativePath,
             content = defaultFile.content,
-            diagnostics = ProjectScaffolder.analyzeFile(defaultFile),
+            diagnostics = initialDiags,
           ),
         )
       } else {
@@ -365,51 +376,60 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   private fun refreshInsights(project: AndroidProject) {
-    val diags = ProjectInsightsEngine.runLiveDiagnostics(project)
-    val health = ProjectInsightsEngine.computeHealthReport(project)
-    val deps = ProjectInsightsEngine.inspectDependencies(project)
-    val perms = ProjectInsightsEngine.inspectManifestPermissions(project)
-    val symbols = ProjectInsightsEngine.extractProjectSymbols(project)
-    val query = _uiState.value.insightsState.projectSearchQuery
-    val hits =
-      if (query.isNotBlank()) ProjectInsightsEngine.searchAcrossProject(project, query)
-      else emptyList()
-    _uiState.update { state ->
-      state.copy(
-        insightsState =
-          state.insightsState.copy(
-            diagnostics = diags,
-            healthReport = health,
-            dependencies = deps,
-            permissions = perms,
-            symbols = symbols,
-            projectSearchHits = hits,
-          ),
-      )
-    }
+    insightsJob?.cancel()
+    insightsJob =
+      viewModelScope.launch(Dispatchers.Default) {
+        val diags = ProjectInsightsEngine.runLiveDiagnostics(project)
+        val health = ProjectInsightsEngine.computeHealthReport(project, precomputedDiagnostics = diags)
+        val deps = ProjectInsightsEngine.inspectDependencies(project)
+        val perms = ProjectInsightsEngine.inspectManifestPermissions(project)
+        val symbols = ProjectInsightsEngine.extractProjectSymbols(project)
+        val query = _uiState.value.insightsState.projectSearchQuery
+        val hits =
+          if (query.isNotBlank()) ProjectInsightsEngine.searchAcrossProject(project, query)
+          else emptyList()
+        _uiState.update { state ->
+          if (state.activeProject?.id != project.id) return@update state
+          state.copy(
+            insightsState =
+              state.insightsState.copy(
+                diagnostics = diags,
+                healthReport = health,
+                dependencies = deps,
+                permissions = perms,
+                symbols = symbols,
+                projectSearchHits = hits,
+              ),
+          )
+        }
+      }
   }
 
   fun saveActiveProject() {
     viewModelScope.launch {
       val saved = saveActiveProjectIfDirty()
-      if (saved) showMessage("Project saved")
+      if (saved) showMessage("Project saved & synced to phone folder")
     }
   }
 
   private suspend fun saveActiveProjectIfDirty(): Boolean {
     val current = _uiState.value.activeProject ?: return false
-    val tabsMap = _uiState.value.openTabs.associateBy { it.relativePath }
-    val updatedFiles =
-      current.files.map { f ->
-        tabsMap[f.relativePath]?.let { tab ->
-          if (f.isBinary) f else f.copy(content = tab.content)
-        } ?: f
+    val updatedProject =
+      withContext(Dispatchers.Default) {
+        val tabsMap = _uiState.value.openTabs.associateBy { it.relativePath }
+        val updatedFiles =
+          current.files.map { f ->
+            tabsMap[f.relativePath]?.let { tab ->
+              if (f.isBinary) f else f.copy(content = tab.content)
+            } ?: f
+          }
+        var proj = current.copy(files = updatedFiles)
+        if (proj.mode == ProjectMode.SINGLE_JAVA) {
+          proj = ProjectScaffolder.ensureSingleJavaSupportFiles(proj)
+        }
+        proj
       }
-    var updatedProject = current.copy(files = updatedFiles)
-    if (updatedProject.mode == ProjectMode.SINGLE_JAVA) {
-      updatedProject = ProjectScaffolder.ensureSingleJavaSupportFiles(updatedProject)
-    }
-    projectRepo.saveProject(updatedProject)
+    projectRepo.saveProject(updatedProject, preferences.value.externalWorkspaceTreeUri.ifBlank { null })
     _uiState.update { state ->
       state.copy(
         activeProject = updatedProject,
@@ -418,6 +438,77 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     }
     refreshInsights(updatedProject)
     return true
+  }
+
+  fun syncActiveProjectWithStorage() {
+    viewModelScope.launch {
+      saveActiveProjectIfDirty()
+      val current = _uiState.value.activeProject ?: return@launch
+      val workspaceUri = preferences.value.externalWorkspaceTreeUri.ifBlank { null }
+      val syncRes = projectRepo.syncProjectWithExternalStorage(current, workspaceTreeUri = workspaceUri)
+      val synced = syncRes.project
+      val updatedMap = synced.files.associateBy { it.relativePath }
+      val refreshedTabs =
+        withContext(Dispatchers.Default) {
+          _uiState.value.openTabs.map { tab ->
+            val diskFile = updatedMap[tab.relativePath]
+            if (diskFile != null && !diskFile.isBinary && diskFile.content != tab.content) {
+              tab.copy(
+                content = diskFile.content,
+                isDirty = false,
+                diagnostics = ProjectScaffolder.analyzeFile(diskFile),
+              )
+            } else {
+              tab.copy(isDirty = false)
+            }
+          }
+        }
+      _uiState.update {
+        it.copy(
+          activeProject = synced,
+          openTabs = refreshedTabs,
+        )
+      }
+      refreshInsights(synced)
+      showMessage(
+        if (syncRes.totalSynced > 0) "Synced ${syncRes.totalSynced} external file change(s) from ${synced.folderName}"
+        else "Folder synced (${synced.folderName})",
+      )
+    }
+  }
+
+  fun updateActiveProjectSdks(minSdk: Int, compileSdk: Int, targetSdk: Int) {
+    viewModelScope.launch {
+      saveActiveProjectIfDirty()
+      val current = _uiState.value.activeProject ?: return@launch
+      val updated =
+        withContext(Dispatchers.Default) {
+          ProjectScaffolder.updateProjectGradleSdks(
+            project = current,
+            minSdk = minSdk,
+            compileSdk = compileSdk,
+            targetSdk = targetSdk,
+          )
+        }
+      projectRepo.saveProject(updated, preferences.value.externalWorkspaceTreeUri.ifBlank { null })
+      val fileMap = updated.files.associateBy { it.relativePath }
+      _uiState.update { state ->
+        state.copy(
+          activeProject = updated,
+          openTabs =
+            state.openTabs.map { tab ->
+              val updatedFile = fileMap[tab.relativePath]
+              if (updatedFile != null && tab.content != updatedFile.content) {
+                tab.copy(content = updatedFile.content, isDirty = false)
+              } else {
+                tab
+              }
+            },
+        )
+      }
+      refreshInsights(updated)
+      showMessage("Updated SDKs: Compile $compileSdk, Target $targetSdk, Min $minSdk")
+    }
   }
 
   fun renameProject(projectId: String, newName: String) {
@@ -439,14 +530,23 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun deleteProject(projectId: String) {
     viewModelScope.launch {
-      projectRepo.deleteProject(projectId)
+      val workspaceUri = preferences.value.externalWorkspaceTreeUri.ifBlank { null }
+      projectRepo.deleteProject(projectId, workspaceTreeUri = workspaceUri)
       if (_uiState.value.activeProject?.id == projectId) {
         val next = projectRepo.projects.value.firstOrNull()
         if (next != null) {
-          projectRepo.openProject(next.id)?.let { openProjectInEditor(it) }
+          projectRepo.openProject(next.id, workspaceTreeUri = workspaceUri)?.let { openProjectInEditor(it) }
         } else {
           val fallback =
-            projectRepo.createProject("HelloNebula", "com.nebula.hello", ProjectMode.FULL_PROJECT)
+            projectRepo.createProject(
+              ProjectCreationConfig(
+                name = "HelloNebula",
+                packageName = "com.nebula.hello",
+                applicationId = "com.nebula.hello",
+                mode = ProjectMode.FULL_PROJECT,
+              ),
+              workspaceTreeUri = workspaceUri,
+            )
           openProjectInEditor(fallback)
         }
       }
@@ -513,22 +613,26 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun searchInsideActiveProject(query: String) {
     val project = _uiState.value.activeProject ?: return
-    val hits = ProjectInsightsEngine.searchAcrossProject(project, query)
-    _uiState.update {
-      it.copy(
-        insightsState =
-          it.insightsState.copy(
-            projectSearchQuery = query,
-            projectSearchHits = hits,
-          ),
-      )
+    viewModelScope.launch(Dispatchers.Default) {
+      val hits = ProjectInsightsEngine.searchAcrossProject(project, query)
+      _uiState.update {
+        it.copy(
+          insightsState =
+            it.insightsState.copy(
+              projectSearchQuery = query,
+              projectSearchHits = hits,
+            ),
+        )
+      }
     }
   }
 
   fun inspectDownloadedApk(apkFile: File) {
-    val details = ProjectInsightsEngine.inspectApkArchive(getApplication(), apkFile)
-    _uiState.update {
-      it.copy(insightsState = it.insightsState.copy(inspectedApk = details))
+    viewModelScope.launch(Dispatchers.IO) {
+      val details = ProjectInsightsEngine.inspectApkArchive(getApplication(), apkFile)
+      _uiState.update {
+        it.copy(insightsState = it.insightsState.copy(inspectedApk = details))
+      }
     }
   }
 
@@ -563,7 +667,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       EditorTabState(
         relativePath = file.relativePath,
         content = file.content,
-        diagnostics = ProjectScaffolder.analyzeFile(file),
+        diagnostics = emptyList(),
       )
     _uiState.update {
       it.copy(
@@ -572,6 +676,17 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         isFileExplorerOpen = false,
         insightsState = it.insightsState.copy(recentFilePaths = recent),
       )
+    }
+    viewModelScope.launch(Dispatchers.Default) {
+      val diags = ProjectScaffolder.analyzeFile(file)
+      _uiState.update { state ->
+        state.copy(
+          openTabs =
+            state.openTabs.map { t ->
+              if (t.relativePath == file.relativePath) t.copy(diagnostics = diags) else t
+            },
+        )
+      }
     }
   }
 
@@ -599,15 +714,14 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           } else if (tab.content == newContent) {
             tab
           } else {
+            val maxUndo = if (newContent.length > 60_000 || tab.content.length > 60_000) 15 else 50
             val nextUndo =
-              if (recordUndo) (tab.undoStack + tab.content).takeLast(50) else tab.undoStack
-            val diags = ProjectScaffolder.analyzeFile(fileTemplate.copy(content = newContent))
+              if (recordUndo) (tab.undoStack + tab.content).takeLast(maxUndo) else tab.undoStack
             tab.copy(
               content = newContent,
               isDirty = true,
               undoStack = nextUndo,
               redoStack = if (recordUndo) emptyList() else tab.redoStack,
-              diagnostics = diags,
             )
           }
         }
@@ -620,6 +734,21 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         )
       state.copy(openTabs = updatedTabs, activeProject = updatedProject)
     }
+
+    diagnosticsJob?.cancel()
+    diagnosticsJob =
+      viewModelScope.launch(Dispatchers.Default) {
+        delay(280L)
+        val diags = ProjectScaffolder.analyzeFile(fileTemplate.copy(content = newContent))
+        _uiState.update { state ->
+          state.copy(
+            openTabs =
+              state.openTabs.map { t ->
+                if (t.relativePath == activePath && t.content == newContent) t.copy(diagnostics = diags) else t
+              },
+          )
+        }
+      }
   }
 
   fun insertSnippetIntoActiveTab(snippetCode: String) {
@@ -637,6 +766,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     val fileTemplate = project.files.firstOrNull { it.relativePath == active.relativePath } ?: return
 
     _uiState.update { state ->
+      val maxUndo = if (previous.length > 60_000) 15 else 50
       val updatedTabs =
         state.openTabs.map { tab ->
           if (tab.relativePath != active.relativePath) {
@@ -646,13 +776,29 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
               content = previous,
               isDirty = true,
               undoStack = tab.undoStack.dropLast(1),
-              redoStack = (tab.redoStack + tab.content).takeLast(50),
-              diagnostics = ProjectScaffolder.analyzeFile(fileTemplate.copy(content = previous)),
+              redoStack = (tab.redoStack + tab.content).takeLast(maxUndo),
             )
           }
         }
-      state.copy(openTabs = updatedTabs)
+      val updatedProject =
+        project.copy(
+          files =
+            project.files.map {
+              if (it.relativePath == active.relativePath) it.copy(content = previous) else it
+            },
+        )
+      state.copy(openTabs = updatedTabs, activeProject = updatedProject)
     }
+    diagnosticsJob?.cancel()
+    diagnosticsJob =
+      viewModelScope.launch(Dispatchers.Default) {
+        val diags = ProjectScaffolder.analyzeFile(fileTemplate.copy(content = previous))
+        _uiState.update { state ->
+          state.copy(
+            openTabs = state.openTabs.map { t -> if (t.relativePath == active.relativePath) t.copy(diagnostics = diags) else t },
+          )
+        }
+      }
   }
 
   fun redoActiveTab() {
@@ -663,6 +809,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     val fileTemplate = project.files.firstOrNull { it.relativePath == active.relativePath } ?: return
 
     _uiState.update { state ->
+      val maxUndo = if (next.length > 60_000) 15 else 50
       val updatedTabs =
         state.openTabs.map { tab ->
           if (tab.relativePath != active.relativePath) {
@@ -671,14 +818,30 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             tab.copy(
               content = next,
               isDirty = true,
-              undoStack = (tab.undoStack + tab.content).takeLast(50),
+              undoStack = (tab.undoStack + tab.content).takeLast(maxUndo),
               redoStack = tab.redoStack.dropLast(1),
-              diagnostics = ProjectScaffolder.analyzeFile(fileTemplate.copy(content = next)),
             )
           }
         }
-      state.copy(openTabs = updatedTabs)
+      val updatedProject =
+        project.copy(
+          files =
+            project.files.map {
+              if (it.relativePath == active.relativePath) it.copy(content = next) else it
+            },
+        )
+      state.copy(openTabs = updatedTabs, activeProject = updatedProject)
     }
+    diagnosticsJob?.cancel()
+    diagnosticsJob =
+      viewModelScope.launch(Dispatchers.Default) {
+        val diags = ProjectScaffolder.analyzeFile(fileTemplate.copy(content = next))
+        _uiState.update { state ->
+          state.copy(
+            openTabs = state.openTabs.map { t -> if (t.relativePath == active.relativePath) t.copy(diagnostics = diags) else t },
+          )
+        }
+      }
   }
 
   fun formatActiveTab() {
@@ -687,9 +850,14 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       _uiState.value.activeProject?.files?.firstOrNull { it.relativePath == active.relativePath }
         ?: return
     if (file.isBinary) return
-    val formatted = ProjectScaffolder.formatCode(active.content, file.language, preferences.value.tabSize)
-    updateActiveTabContent(formatted)
-    showMessage("Formatted ${file.fileName}")
+    viewModelScope.launch {
+      val formatted =
+        withContext(Dispatchers.Default) {
+          ProjectScaffolder.formatCode(active.content, file.language, preferences.value.tabSize)
+        }
+      updateActiveTabContent(formatted)
+      showMessage("Formatted ${file.fileName}")
+    }
   }
 
   fun toggleFindReplaceBar(show: Boolean? = null) {
@@ -1938,9 +2106,15 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
           showMessage("Open or create a project first.")
           return@launch
         }
+        val workspaceUri = preferences.value.externalWorkspaceTreeUri.ifBlank { null }
+        val syncRes = projectRepo.syncProjectWithExternalStorage(project, workspaceTreeUri = workspaceUri)
+        if (syncRes.totalSynced > 0) {
+          project = syncRes.project
+          _uiState.update { it.copy(activeProject = project) }
+        }
         if (project.mode == ProjectMode.SINGLE_JAVA) {
-          project = ProjectScaffolder.ensureSingleJavaSupportFiles(project)
-          projectRepo.saveProject(project)
+          project = withContext(Dispatchers.Default) { ProjectScaffolder.ensureSingleJavaSupportFiles(project) }
+          projectRepo.saveProject(project, workspaceUri)
           _uiState.update { it.copy(activeProject = project) }
         }
 
@@ -1949,7 +2123,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         val startedAtMs = System.currentTimeMillis()
 
         // 1. Validate project structure & static diagnostics (works offline without AI!)
-        val validationErrors = ProjectScaffolder.validateProject(project)
+        val validationErrors = withContext(Dispatchers.Default) { ProjectScaffolder.validateProject(project) }
         if (validationErrors.isNotEmpty()) {
           val rawText = validationErrors.joinToString("\n")
           val parsed = BuildLogParser.parseBuildLogs(rawText, fallbackErrorMessage = rawText)
@@ -2835,6 +3009,125 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       vault.clearReleaseSigningConfig()
       showMessage("Cleared release signing credentials")
     }
+  }
+
+  fun setExternalWorkspaceTree(treeUri: String, label: String) {
+    viewModelScope.launch {
+      prefsRepo.setExternalWorkspaceTree(treeUri, label)
+      val current = _uiState.value.activeProject
+      if (current != null && treeUri.isNotBlank()) {
+        projectRepo.saveProject(current, workspaceTreeUri = treeUri)
+      }
+      showMessage(
+        if (treeUri.isBlank()) "Unlinked shared phone storage folder"
+        else "Linked phone storage folder: ${label.ifBlank { "Selected Folder" }}",
+      )
+    }
+  }
+
+  fun generateAiProjectBlueprintForCreation(
+    ideaPrompt: String,
+    preferredLanguage: ProgrammingLanguage,
+    minSdk: Int,
+    compileSdk: Int,
+    targetSdk: Int,
+  ) {
+    if (ideaPrompt.isBlank()) return
+    viewModelScope.launch {
+      val provider = _uiState.value.geminiState.activeProvider
+      val key =
+        vault.getAiProviderKey(provider) ?: vault.getAllAiProviderKeys().entries.firstOrNull()?.value
+      if (key.isNullOrBlank()) {
+        _uiState.update {
+          it.copy(
+            aiProjectDraftState =
+              AiProjectDraftState(
+                isGenerating = false,
+                errorMessage = "Configure an AI API key in AI Studio first.",
+              ),
+          )
+        }
+        return@launch
+      }
+      _uiState.update {
+        it.copy(
+          aiProjectDraftState =
+            AiProjectDraftState(
+              isGenerating = true,
+              statusMessage = "Discovering AI models & designing project...",
+            ),
+        )
+      }
+      if (_uiState.value.geminiState.autoDiscoveredModels.isEmpty()) {
+        discoverAiProviderModelsInternal(key, provider, bypassCache = false)
+      }
+      val candidates = resolveCandidateModelOrder()
+      if (candidates.isEmpty()) {
+        _uiState.update {
+          it.copy(
+            aiProjectDraftState =
+              AiProjectDraftState(
+                isGenerating = false,
+                errorMessage = "No available AI model found. Refresh models in AI Studio.",
+              ),
+          )
+        }
+        return@launch
+      }
+      val blueprintRes =
+        geminiEngine.generateSmartProjectBlueprint(
+          provider = provider,
+          apiKey = key,
+          candidateModelIds = candidates,
+          customBaseUrl = preferences.value.customOpenAiBaseUrl,
+          ideaPrompt = ideaPrompt,
+          preferredLanguage = preferredLanguage,
+          minSdk = minSdk,
+          compileSdk = compileSdk,
+          targetSdk = targetSdk,
+          onModelAttempting = { activeModel ->
+            _uiState.update { s ->
+              s.copy(
+                geminiState = s.geminiState.copy(activeStatusLine = "Using $activeModel"),
+                aiProjectDraftState =
+                  s.aiProjectDraftState.copy(
+                    statusMessage = "Using $activeModel to generate project files...",
+                  ),
+              )
+            }
+          },
+        )
+      blueprintRes
+        .onSuccess { bp ->
+          prefsRepo.setLastWorkingGeminiModel(bp.modelUsed)
+          _uiState.update { s ->
+            s.copy(
+              geminiState = s.geminiState.copy(activeStatusLine = "Using ${bp.modelUsed}"),
+              aiProjectDraftState =
+                AiProjectDraftState(
+                  isGenerating = false,
+                  statusMessage = "Ready (${bp.modelUsed}): ${bp.summary}",
+                  blueprint = bp,
+                ),
+            )
+          }
+        }
+        .onFailure { err ->
+          _uiState.update { s ->
+            s.copy(
+              aiProjectDraftState =
+                AiProjectDraftState(
+                  isGenerating = false,
+                  errorMessage = err.message ?: "Failed to generate project blueprint.",
+                ),
+            )
+          }
+        }
+    }
+  }
+
+  fun clearAiProjectBlueprint() {
+    _uiState.update { it.copy(aiProjectDraftState = AiProjectDraftState()) }
   }
 
   fun clearAllVaultSecrets() {

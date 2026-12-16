@@ -88,7 +88,7 @@ data class ProjectCreationConfig(
   val name: String = "NebulaApp",
   val packageName: String = "com.nebula.app",
   val applicationId: String = "com.nebula.app",
-  val projectLocation: String = "internal/nebula_projects",
+  val projectLocation: String = "",
   val mode: ProjectMode = ProjectMode.FULL_PROJECT,
   val language: ProgrammingLanguage = ProgrammingLanguage.KOTLIN,
   val template: ProjectTemplate = ProjectTemplate.KOTLIN_APP,
@@ -103,6 +103,7 @@ data class ProjectCreationConfig(
   val versionName: String = "1.0.0",
   val versionCode: Int = 1,
   val description: String = "Android application built with Nebula IDE 2.0",
+  val initialFiles: List<ProjectFile> = emptyList(),
 )
 
 data class AndroidProject(
@@ -117,6 +118,7 @@ data class AndroidProject(
   val compileSdk: Int = 36,
   val applicationId: String = packageName,
   val projectLocation: String = "",
+  val folderName: String = "",
   val programmingLanguage: ProgrammingLanguage = ProgrammingLanguage.JAVA,
   val template: ProjectTemplate = ProjectTemplate.JAVA_APP,
   val gradleVersion: String = "8.11.1",
@@ -159,6 +161,8 @@ data class ProjectSummary(
   val compileSdk: Int = 36,
   val targetSdk: Int = 36,
   val hasCustomIcon: Boolean = false,
+  val folderName: String = "",
+  val projectLocation: String = "",
 )
 
 enum class DiagnosticSeverity {

@@ -75,6 +75,8 @@ data class IdePreferences(
   val customOpenAiModelHint: String = "",
   val defaultBuildType: String = "debug",
   val onboardingSplashSeen: Boolean = false,
+  val externalWorkspaceTreeUri: String = "",
+  val externalWorkspaceLabel: String = "",
 )
 
 class IdePreferencesRepository(private val context: Context) {
@@ -129,6 +131,8 @@ class IdePreferencesRepository(private val context: Context) {
         customOpenAiModelHint = prefs[KEY_CUSTOM_OPENAI_HINT] ?: "",
         defaultBuildType = prefs[KEY_DEFAULT_BUILD_TYPE] ?: "debug",
         onboardingSplashSeen = prefs[KEY_ONBOARDING_SPLASH_SEEN] ?: false,
+        externalWorkspaceTreeUri = prefs[KEY_EXTERNAL_WORKSPACE_TREE_URI] ?: "",
+        externalWorkspaceLabel = prefs[KEY_EXTERNAL_WORKSPACE_LABEL] ?: "",
       )
     }
 
@@ -249,6 +253,13 @@ class IdePreferencesRepository(private val context: Context) {
     }
   }
 
+  suspend fun setExternalWorkspaceTree(treeUri: String, label: String) {
+    context.ideDataStore.edit {
+      it[KEY_EXTERNAL_WORKSPACE_TREE_URI] = treeUri.trim()
+      it[KEY_EXTERNAL_WORKSPACE_LABEL] = label.trim()
+    }
+  }
+
   companion object {
     const val GEMINI_MODEL_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
 
@@ -286,5 +297,7 @@ class IdePreferencesRepository(private val context: Context) {
     private val KEY_CUSTOM_OPENAI_HINT = stringPreferencesKey("custom_openai_model_hint")
     private val KEY_DEFAULT_BUILD_TYPE = stringPreferencesKey("default_build_type")
     private val KEY_ONBOARDING_SPLASH_SEEN = booleanPreferencesKey("onboarding_splash_seen")
+    private val KEY_EXTERNAL_WORKSPACE_TREE_URI = stringPreferencesKey("external_workspace_tree_uri")
+    private val KEY_EXTERNAL_WORKSPACE_LABEL = stringPreferencesKey("external_workspace_label")
   }
 }

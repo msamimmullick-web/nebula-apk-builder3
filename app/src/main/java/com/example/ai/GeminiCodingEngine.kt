@@ -1,7 +1,9 @@
 package com.example.ai
 
 import com.example.project.AndroidProject
+import com.example.project.ProgrammingLanguage
 import com.example.project.ProjectFile
+import com.example.project.ProjectTemplate
 import com.example.security.AiProviderKind
 import org.json.JSONArray
 import org.json.JSONObject
@@ -362,6 +364,186 @@ class GeminiCodingEngine(
       }
     }
     return Result.failure(IllegalStateException(lastFailure))
+  }
+
+  /**
+   * Generates a complete Android project blueprint (metadata + clean initial source/XML files)
+   * from a plain-language user idea using dynamic model fallback with zero hardcoded model names.
+   */
+  suspend fun generateSmartProjectBlueprint(
+    provider: AiProviderKind,
+    apiKey: String,
+    candidateModelIds: List<String>,
+    customBaseUrl: String,
+    ideaPrompt: String,
+    preferredLanguage: ProgrammingLanguage,
+    minSdk: Int,
+    compileSdk: Int,
+    targetSdk: Int,
+    onModelAttempting: (String) -> Unit = {},
+  ): Result<AiProjectBlueprint> {
+    val activeCandidates =
+      candidateModelIds
+        .map { it.removePrefix("models/").trim() }
+        .filter { it.isNotBlank() && !geminiClient.isModelUnavailableForSession(it) }
+        .distinct()
+
+    if (activeCandidates.isEmpty()) {
+      return Result.failure(
+        IllegalStateException("No coding-capable AI model available. Connect or refresh an AI key first."),
+      )
+    }
+
+    val systemPrompt =
+      """
+      You are an Android Studio Project Architect generating a ready-to-build Android project structure.
+      Respond ONLY with valid JSON matching this schema:
+      {
+        "name": "AppNameNoSpacesOrCleanName",
+        "packageName": "com.nebula.appname",
+        "language": "KOTLIN" | "JAVA" | "JAVA_AND_KOTLIN",
+        "template": "JAVA_APP" | "KOTLIN_APP" | "EMPTY_ACTIVITY" | "MATERIAL3_NAV" | "CAMERA_GALLERY" | "API_CLIENT" | "SETTINGS_DASHBOARD",
+        "description": "Concise 1-sentence app description",
+        "minSdk": $minSdk,
+        "compileSdk": $compileSdk,
+        "targetSdk": $targetSdk,
+        "summary": "Brief summary of generated screens and files",
+        "files": [
+          {
+            "path": "app/src/main/java/com/nebula/appname/MainActivity.kt",
+            "content": "Full valid compilable Kotlin/Java/XML content"
+          }
+        ]
+      }
+      Rules:
+      1. Every source file in "files" MUST compile cleanly with minSdk=$minSdk, compileSdk=$compileSdk, targetSdk=$targetSdk.
+      2. Match package declarations and XML IDs cleanly with no broken imports or undefined resources.
+      3. Include at least MainActivity (in the chosen language) and activity_main.xml (or custom layout/helper classes) implementing the requested app features cleanly.
+      """.trimIndent()
+
+    val userPrompt =
+      """
+      User Idea / Project Request: $ideaPrompt
+      Preferred Language: ${preferredLanguage.label}
+      SDK Constraints: minSdk=$minSdk, compileSdk=$compileSdk, targetSdk=$targetSdk
+      Generate the complete project blueprint JSON now.
+      """.trimIndent()
+
+    var lastFailure = "AI project blueprint generation failed."
+    for (candidate in activeCandidates) {
+      onModelAttempting(candidate)
+      when (
+        val res =
+          aiProviderClient.streamGenerate(
+            provider = provider,
+            apiKey = apiKey,
+            modelId = candidate,
+            systemInstruction = systemPrompt,
+            userPrompt = userPrompt,
+            customOpenAiBaseUrl = customBaseUrl,
+            onChunk = {},
+          )
+      ) {
+        is GeminiGenerationResult.Success -> {
+          val parsed =
+            parseProjectBlueprintResponse(
+              rawText = res.text,
+              fallbackLanguage = preferredLanguage,
+              defaultMinSdk = minSdk,
+              defaultCompileSdk = compileSdk,
+              defaultTargetSdk = targetSdk,
+              modelUsed = res.modelUsed.ifBlank { candidate },
+            )
+          if (parsed != null) {
+            return Result.success(parsed)
+          }
+          lastFailure = "AI returned an incomplete project blueprint. Try refining the prompt."
+        }
+        is GeminiGenerationResult.Failure -> {
+          lastFailure = res.message
+          val shouldTryNext =
+            res.isModelUnavailable ||
+              GeminiApiClient.shouldFallbackOnFailure(
+                httpCode = res.httpCode,
+                rawMessageOrBody = res.message,
+                isQuotaExceeded = res.isQuotaExceeded,
+              )
+          if (shouldTryNext) {
+            geminiClient.markModelUnavailableForSession(candidate)
+          } else {
+            break
+          }
+        }
+      }
+    }
+    return Result.failure(IllegalStateException(lastFailure))
+  }
+
+  fun parseProjectBlueprintResponse(
+    rawText: String,
+    fallbackLanguage: ProgrammingLanguage,
+    defaultMinSdk: Int,
+    defaultCompileSdk: Int,
+    defaultTargetSdk: Int,
+    modelUsed: String,
+  ): AiProjectBlueprint? {
+    val cleaned =
+      rawText
+        .trim()
+        .removePrefix("```json")
+        .removePrefix("```")
+        .removeSuffix("```")
+        .trim()
+    val start = cleaned.indexOf('{')
+    val end = cleaned.lastIndexOf('}')
+    if (start < 0 || end <= start) return null
+    return try {
+      val root = JSONObject(cleaned.substring(start, end + 1))
+      val rawName = root.optString("name", "").trim().ifBlank { "SmartNebulaApp" }
+      val slug = rawName.lowercase().replace(Regex("[^a-z0-9]"), "").ifBlank { "smartapp" }
+      val rawPkg = root.optString("packageName", "").trim().lowercase().ifBlank { "com.nebula.$slug" }
+      val cleanPkg = if (rawPkg.contains('.')) rawPkg else "com.nebula.$slug"
+      val lang =
+        runCatching { ProgrammingLanguage.valueOf(root.optString("language").trim().uppercase()) }
+          .getOrDefault(fallbackLanguage)
+      val tpl =
+        runCatching { ProjectTemplate.valueOf(root.optString("template").trim().uppercase()) }
+          .getOrDefault(
+            if (lang == ProgrammingLanguage.JAVA) ProjectTemplate.JAVA_APP else ProjectTemplate.KOTLIN_APP,
+          )
+      val minSdk = root.optInt("minSdk", defaultMinSdk).coerceIn(21, 37)
+      val targetSdk = root.optInt("targetSdk", defaultTargetSdk).coerceAtLeast(minSdk)
+      val compileSdk = root.optInt("compileSdk", defaultCompileSdk).coerceAtLeast(targetSdk)
+      val description = root.optString("description", "").trim().ifBlank { "Android app generated with AI Architect" }
+      val summary = root.optString("summary", "").trim()
+
+      val filesArr = root.optJSONArray("files") ?: JSONArray()
+      val parsedFiles = mutableListOf<ProjectFile>()
+      for (i in 0 until filesArr.length()) {
+        val obj = filesArr.optJSONObject(i) ?: continue
+        val rel = obj.optString("path", "").replace('\\', '/').trim().trimStart('/')
+        val content = obj.optString("content", "")
+        if (rel.isNotBlank() && !rel.contains("..") && content.isNotBlank()) {
+          parsedFiles.add(ProjectFile(relativePath = rel, content = content))
+        }
+      }
+      AiProjectBlueprint(
+        name = rawName.take(40),
+        packageName = cleanPkg,
+        applicationId = cleanPkg,
+        language = lang,
+        template = tpl,
+        description = description,
+        minSdk = minSdk,
+        compileSdk = compileSdk,
+        targetSdk = targetSdk,
+        summary = summary.ifBlank { "Prepared ${parsedFiles.size} custom file(s)" },
+        initialFiles = parsedFiles,
+        modelUsed = modelUsed,
+      )
+    } catch (_: Exception) {
+      null
+    }
   }
 
   private fun buildCodingSystemPrompt(project: AndroidProject, action: AiCodingAction): String =
