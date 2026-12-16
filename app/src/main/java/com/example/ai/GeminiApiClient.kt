@@ -1,5 +1,6 @@
 package com.example.ai
 
+import com.example.network.NetworkHealthHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -8,13 +9,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
-import java.net.ConnectException
-import java.net.SocketTimeoutException
 import java.net.URLEncoder
-import java.net.UnknownHostException
 import java.util.Collections
-import java.util.concurrent.TimeUnit
 
 sealed class GeminiDiscoveryResult {
   data class Success(val models: List<DiscoveredGeminiModel>) : GeminiDiscoveryResult()
@@ -40,12 +36,12 @@ sealed class GeminiGenerationResult {
 
 class GeminiApiClient(
   private val httpClient: OkHttpClient =
-    OkHttpClient.Builder()
-      .connectTimeout(12, TimeUnit.SECONDS)
-      .readTimeout(45, TimeUnit.SECONDS)
-      .writeTimeout(20, TimeUnit.SECONDS)
-      .callTimeout(75, TimeUnit.SECONDS)
-      .build(),
+    NetworkHealthHelper.buildResilientOkHttpClient(
+      connectTimeoutSeconds = 25L,
+      readTimeoutSeconds = 90L,
+      writeTimeoutSeconds = 45L,
+      callTimeoutSeconds = 120L,
+    ),
   private val baseUrl: String = OFFICIAL_BASE_URL,
 ) {
 
@@ -91,7 +87,7 @@ class GeminiApiClient(
               .url(urlBuilder.toString())
               .get()
               .build()
-          httpClient.newCall(request).execute().use { response ->
+          NetworkHealthHelper.executeWithTransientRetry(httpClient, request).use { response ->
             val bodyStr = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
               val msg = formatReadableHttpError(response.code, bodyStr, isDiscovery = true)
@@ -238,7 +234,7 @@ class GeminiApiClient(
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        NetworkHealthHelper.executeWithTransientRetry(httpClient, request).use { response ->
           val latency = System.currentTimeMillis() - started
           val bodyStr = response.body?.string().orEmpty()
           if (!response.isSuccessful) {
@@ -499,20 +495,15 @@ class GeminiApiClient(
       }
     }
 
-    fun formatReadableNetworkError(error: Throwable): String {
-      return when (error) {
-        is UnknownHostException ->
-          "Network error: Unable to reach Gemini servers. Check your internet connection."
-        is SocketTimeoutException ->
-          "Network timeout: Gemini API took too long to respond. Please try again."
-        is ConnectException ->
-          "Connection failed: Could not connect to Gemini API."
-        is IOException ->
-          "Network error: ${error.message?.takeUnless { it.contains("{") } ?: "Unable to communicate with Gemini API."}"
-        else ->
-          error.message?.takeUnless { it.contains("{") } ?: "Unexpected error communicating with Gemini API."
-      }
-    }
+    fun formatReadableNetworkError(
+      error: Throwable,
+      hasInternetInterface: Boolean? = null,
+    ): String =
+      NetworkHealthHelper.formatReadableNetworkError(
+        error = error,
+        serviceName = "Gemini API",
+        hasInternetInterface = hasInternetInterface,
+      )
 
     fun classifyModelTier(id: String, supportsGenerate: Boolean, description: String): ModelTierStatus {
       if (!supportsGenerate) return ModelTierStatus.PAID_OR_RESTRICTED

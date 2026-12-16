@@ -1,5 +1,6 @@
 package com.example.ai
 
+import com.example.network.NetworkHealthHelper
 import com.example.security.AiProviderKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -13,7 +14,6 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 data class DiscoveredAiModel(
@@ -42,12 +42,12 @@ data class AiAutoDiscoveryResult(
 
 class AiProviderClient(
   private val httpClient: OkHttpClient =
-    OkHttpClient.Builder()
-      .connectTimeout(12, TimeUnit.SECONDS)
-      .readTimeout(45, TimeUnit.SECONDS)
-      .writeTimeout(20, TimeUnit.SECONDS)
-      .callTimeout(75, TimeUnit.SECONDS)
-      .build(),
+    NetworkHealthHelper.buildResilientOkHttpClient(
+      connectTimeoutSeconds = 25L,
+      readTimeoutSeconds = 100L,
+      writeTimeoutSeconds = 45L,
+      callTimeoutSeconds = 150L,
+    ),
   private val geminiBaseUrl: String = GeminiApiClient.OFFICIAL_BASE_URL,
   private val openRouterBaseUrl: String = "https://openrouter.ai/api/v1",
 ) {
@@ -123,7 +123,7 @@ class AiProviderClient(
           .addHeader("Authorization", "Bearer $apiKey")
           .get()
           .build()
-      httpClient.newCall(req).execute().use { resp ->
+      NetworkHealthHelper.executeWithTransientRetry(httpClient, req).use { resp ->
         val body = resp.body?.string().orEmpty()
         if (!resp.isSuccessful) {
           val readable =
@@ -199,7 +199,7 @@ class AiProviderClient(
           .addHeader("Authorization", "Bearer $apiKey")
           .get()
           .build()
-      httpClient.newCall(req).execute().use { resp ->
+      NetworkHealthHelper.executeWithTransientRetry(httpClient, req).use { resp ->
         val body = resp.body?.string().orEmpty()
         if (!resp.isSuccessful) {
           val readable =
@@ -340,11 +340,13 @@ class AiProviderClient(
           .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
           .build()
 
-      val call = httpClient.newCall(req)
-      cont.invokeOnCancellation { call.cancel() }
-
-      try {
-        call.execute().use { resp ->
+      var attempt = 0
+      while (attempt < 2 && cont.isActive) {
+        attempt++
+        val call = httpClient.newCall(req)
+        cont.invokeOnCancellation { call.cancel() }
+        try {
+          call.execute().use { resp ->
           if (!resp.isSuccessful) {
             val errBody = resp.body?.string().orEmpty()
             val readable = GeminiApiClient.formatReadableHttpError(resp.code, errBody, isDiscovery = false)
@@ -409,11 +411,30 @@ class AiProviderClient(
               modelUsed = normalizedModel,
             ),
           )
+          return@suspendCancellableCoroutine
         }
       } catch (e: Exception) {
+        val canRetry =
+          attempt < 2 &&
+            cont.isActive &&
+            NetworkHealthHelper.isTransientNetworkError(e)
+        if (canRetry) {
+          try {
+            Thread.sleep(450L)
+          } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            if (cont.isActive) {
+              cont.resume(GeminiGenerationResult.Failure(GeminiApiClient.formatReadableNetworkError(e)))
+            }
+            return@suspendCancellableCoroutine
+          }
+          continue
+        }
         if (cont.isActive) {
           cont.resume(GeminiGenerationResult.Failure(GeminiApiClient.formatReadableNetworkError(e)))
         }
+        return@suspendCancellableCoroutine
+      }
       }
     }
 
@@ -451,11 +472,13 @@ class AiProviderClient(
           .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
           .build()
 
-      val call = httpClient.newCall(req)
-      cont.invokeOnCancellation { call.cancel() }
-
-      try {
-        call.execute().use { resp ->
+      var attempt = 0
+      while (attempt < 2 && cont.isActive) {
+        attempt++
+        val call = httpClient.newCall(req)
+        cont.invokeOnCancellation { call.cancel() }
+        try {
+          call.execute().use { resp ->
           if (!resp.isSuccessful) {
             val errBody = resp.body?.string().orEmpty()
             val unavailable = GeminiApiClient.shouldFallbackOnFailure(resp.code, errBody, resp.code == 429)
@@ -509,11 +532,30 @@ class AiProviderClient(
               modelUsed = modelId,
             ),
           )
+          return@suspendCancellableCoroutine
         }
       } catch (e: Exception) {
+        val canRetry =
+          attempt < 2 &&
+            cont.isActive &&
+            NetworkHealthHelper.isTransientNetworkError(e)
+        if (canRetry) {
+          try {
+            Thread.sleep(450L)
+          } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            if (cont.isActive) {
+              cont.resume(GeminiGenerationResult.Failure(GeminiApiClient.formatReadableNetworkError(e)))
+            }
+            return@suspendCancellableCoroutine
+          }
+          continue
+        }
         if (cont.isActive) {
           cont.resume(GeminiGenerationResult.Failure(GeminiApiClient.formatReadableNetworkError(e)))
         }
+        return@suspendCancellableCoroutine
+      }
       }
     }
 

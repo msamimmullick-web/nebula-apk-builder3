@@ -1,5 +1,6 @@
 package com.example.project
 
+import com.example.network.NetworkHealthHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -7,7 +8,6 @@ import okhttp3.Request
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.StringReader
-import java.util.concurrent.TimeUnit
 
 data class AndroidSdkPlatform(
   val apiLevel: Int,
@@ -35,10 +35,12 @@ data class SdkValidationMessage(
 
 class SdkCatalogRepository(
   private val httpClient: OkHttpClient =
-    OkHttpClient.Builder()
-      .connectTimeout(15, TimeUnit.SECONDS)
-      .readTimeout(20, TimeUnit.SECONDS)
-      .build(),
+    NetworkHealthHelper.buildResilientOkHttpClient(
+      connectTimeoutSeconds = 20L,
+      readTimeoutSeconds = 30L,
+      writeTimeoutSeconds = 20L,
+      callTimeoutSeconds = 45L,
+    ),
   private val repositoryXmlUrl: String = GOOGLE_SDK_REPO_URL,
 ) {
 
@@ -46,7 +48,7 @@ class SdkCatalogRepository(
     withContext(Dispatchers.IO) {
       try {
         val request = Request.Builder().url(repositoryXmlUrl).get().build()
-        httpClient.newCall(request).execute().use { response ->
+        NetworkHealthHelper.executeWithTransientRetry(httpClient, request).use { response ->
           if (!response.isSuccessful) {
             return@withContext Result.failure(
               IllegalStateException("SDK repository HTTP ${response.code}; using offline catalog."),

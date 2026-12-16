@@ -34,6 +34,7 @@ import com.example.github.BuildResultSummary
 import com.example.github.GitHubApiClient
 import com.example.github.GitHubValidationResult
 import com.example.github.StageState
+import com.example.network.NetworkHealthHelper
 import com.example.project.AndroidProject
 import com.example.project.FileLanguage
 import com.example.project.GeneratedIconResources
@@ -53,6 +54,7 @@ import com.example.security.GitHubConfig
 import com.example.security.GitHubPublicStatus
 import com.example.security.ReleaseSigningConfig
 import com.example.security.SecureVaultRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -1073,7 +1075,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             changeConfigDraft =
               it.changeConfigDraft.copy(
                 isFetchingRepos = false,
-                errorMessage = err.message,
+                errorMessage = enrichNetworkFailureMessage(err.message, "GitHub"),
               ),
           )
         }
@@ -1149,7 +1151,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                 it.changeConfigDraft.copy(
                   isTestingConnection = false,
                   connectionValid = false,
-                  connectionMessage = res.reason,
+                  connectionMessage = enrichNetworkFailureMessage(res.reason, "GitHub"),
                 ),
             )
         }
@@ -1422,7 +1424,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                 it.geminiState.copy(
                   isTesting = false,
                   isRefreshingModels = false,
-                  connectionMessage = err.message ?: "API validation failed.",
+                  connectionMessage = enrichNetworkFailureMessage(err.message, provider.label),
                   isError = true,
                 ),
             )
@@ -1573,7 +1575,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             geminiState =
               it.geminiState.copy(
                 isRefreshingModels = false,
-                connectionMessage = err.message ?: "Failed discovering models.",
+                connectionMessage = enrichNetworkFailureMessage(err.message, provider.label),
                 isError = true,
               ),
           )
@@ -1929,6 +1931,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             )
           }
           .onFailure { err ->
+            val readableErr = enrichNetworkFailureMessage(err.message, provider.label)
             _uiState.update { state ->
               state.copy(
                 aiState =
@@ -1936,7 +1939,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                     isRunning = false,
                     isStreamingActive = false,
                     streamingStageLabel = "",
-                    errorMessage = err.message,
+                    errorMessage = readableErr,
                   ),
                 geminiState =
                   state.geminiState.copy(
@@ -1944,7 +1947,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
                   ),
               )
             }
-            speakIfVoiceEnabled("Code generation failed: ${err.message}")
+            speakIfVoiceEnabled("Code generation failed: $readableErr")
           }
       }
   }
@@ -2021,6 +2024,7 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       if (updatedProject.mode == ProjectMode.SINGLE_JAVA) {
         updatedProject = ProjectScaffolder.ensureSingleJavaSupportFiles(updatedProject)
       }
+      updatedProject = ProjectScaffolder.ensureNetworkPermissionsIfUsed(updatedProject)
       projectRepo.saveProject(updatedProject)
 
       _uiState.update { state ->
@@ -2101,10 +2105,26 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
+  private fun enrichNetworkFailureMessage(raw: String?, serviceName: String): String {
+    val msg = raw?.trim().orEmpty()
+    if (NetworkHealthHelper.hasActiveInternetInterface(getApplication()) == false &&
+      (msg.isBlank() ||
+        msg.contains("network", ignoreCase = true) ||
+        msg.contains("resolve", ignoreCase = true) ||
+        msg.contains("timed out", ignoreCase = true) ||
+        msg.contains("connect", ignoreCase = true) ||
+        msg.contains("unable to reach", ignoreCase = true))
+    ) {
+      return "No internet connection detected on this device. Enable Wi-Fi or mobile data and try again."
+    }
+    return msg.ifBlank { "Unable to reach $serviceName. Check your connection and try again." }
+  }
+
   fun runAndBuildApk(skipAiPrepCheck: Boolean = false) {
     buildMonitorJob?.cancel()
     buildMonitorJob =
       viewModelScope.launch {
+        try {
         saveActiveProjectIfDirty()
         var project = _uiState.value.activeProject
         if (project == null) {
@@ -2119,6 +2139,14 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
         }
         if (project.mode == ProjectMode.SINGLE_JAVA) {
           project = withContext(Dispatchers.Default) { ProjectScaffolder.ensureSingleJavaSupportFiles(project) }
+        }
+        val withNetPerms =
+          withContext(Dispatchers.Default) { ProjectScaffolder.ensureNetworkPermissionsIfUsed(project) }
+        if (withNetPerms !== project) {
+          project = withNetPerms
+          projectRepo.saveProject(project, workspaceUri)
+          _uiState.update { it.copy(activeProject = project) }
+        } else if (project.mode == ProjectMode.SINGLE_JAVA) {
           projectRepo.saveProject(project, workspaceUri)
           _uiState.update { it.copy(activeProject = project) }
         }
@@ -2306,7 +2334,11 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             subPathOverride = cloudSubPath,
           )
         if (commitRes.isFailure) {
-          val msg = commitRes.exceptionOrNull()?.message ?: "Repository upload failed."
+          val msg =
+            enrichNetworkFailureMessage(
+              commitRes.exceptionOrNull()?.message,
+              "GitHub",
+            )
           _uiState.update {
             it.copy(
               buildState =
@@ -2366,7 +2398,11 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
             projectPathOverride = cloudSubPath,
           )
         if (dispatchRes.isFailure) {
-          val msg = dispatchRes.exceptionOrNull()?.message ?: "Workflow dispatch failed."
+          val msg =
+            enrichNetworkFailureMessage(
+              dispatchRes.exceptionOrNull()?.message,
+              "GitHub",
+            )
           _uiState.update {
             it.copy(
               buildState =
@@ -2655,6 +2691,21 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
 
         if (!succeeded && vault.getAllAiProviderKeys().isNotEmpty()) {
           launchFailureDiagnosisWithAi(silentIfUnavailable = true)
+        }
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (err: Exception) {
+          val readable = enrichNetworkFailureMessage(err.message, "GitHub")
+          _uiState.update {
+            it.copy(
+              buildState =
+                it.buildState.copy(
+                  isBuilding = false,
+                  statusBanner = "Build Connection Interrupted",
+                  errorMessage = readable,
+                ),
+            )
+          }
         }
       }
   }

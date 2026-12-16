@@ -1,6 +1,7 @@
 package com.example.github
 
 import android.util.Base64
+import com.example.network.NetworkHealthHelper
 import com.example.project.ProjectFile
 import com.example.security.GitHubConfig
 import kotlinx.coroutines.Dispatchers
@@ -14,7 +15,8 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.util.concurrent.TimeUnit
+import java.net.ConnectException
+import java.net.UnknownHostException
 import java.util.zip.ZipInputStream
 
 sealed class GitHubValidationResult {
@@ -24,11 +26,12 @@ sealed class GitHubValidationResult {
 
 class GitHubApiClient(
   private val httpClient: OkHttpClient =
-    OkHttpClient.Builder()
-      .connectTimeout(25, TimeUnit.SECONDS)
-      .readTimeout(60, TimeUnit.SECONDS)
-      .writeTimeout(60, TimeUnit.SECONDS)
-      .build(),
+    NetworkHealthHelper.buildResilientOkHttpClient(
+      connectTimeoutSeconds = 25L,
+      readTimeoutSeconds = 60L,
+      writeTimeoutSeconds = 60L,
+      callTimeoutSeconds = 120L,
+    ),
   private val apiBaseUrl: String = "https://api.github.com",
 ) {
 
@@ -50,7 +53,7 @@ class GitHubApiClient(
           buildAuthorizedRequest("$apiBaseUrl/user/repos?sort=updated&per_page=30", token)
             .get()
             .build()
-        httpClient.newCall(req).execute().use { resp ->
+        NetworkHealthHelper.executeWithTransientRetry(httpClient, req).use { resp ->
           val body = resp.body?.string().orEmpty()
           if (!resp.isSuccessful) {
             return@withContext Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
@@ -78,7 +81,7 @@ class GitHubApiClient(
           Result.success(repos)
         }
       } catch (e: Exception) {
-        Result.failure(e)
+        Result.failure(IllegalStateException(NetworkHealthHelper.formatReadableNetworkError(e, "GitHub")))
       }
     }
 
@@ -551,7 +554,7 @@ class GitHubApiClient(
       val url = "$apiBaseUrl/repos/$owner/$repo/actions/artifacts/$artifactId/zip"
       try {
         val request = buildAuthorizedRequest(url, config.personalAccessToken).get().build()
-        httpClient.newCall(request).execute().use { response ->
+        NetworkHealthHelper.executeWithTransientRetry(httpClient, request).use { response ->
           if (!response.isSuccessful) {
             return@withContext Result.failure(
               IllegalStateException("Artifact download failed with HTTP ${response.code}"),
@@ -602,7 +605,7 @@ class GitHubApiClient(
           Result.success(fallback)
         }
       } catch (e: Exception) {
-        Result.failure(e)
+        Result.failure(IllegalStateException(NetworkHealthHelper.formatReadableNetworkError(e, "GitHub")))
       }
     }
 
@@ -613,7 +616,7 @@ class GitHubApiClient(
       val url = "$apiBaseUrl/repos/$owner/$repo/actions/runs/$runId/logs"
       try {
         val request = buildAuthorizedRequest(url, config.personalAccessToken).get().build()
-        httpClient.newCall(request).execute().use { response ->
+        NetworkHealthHelper.executeWithTransientRetry(httpClient, request).use { response ->
           if (!response.isSuccessful) {
             return@withContext Result.failure(
               IllegalStateException("Failed fetching logs (HTTP ${response.code})"),
@@ -636,7 +639,7 @@ class GitHubApiClient(
           Result.success(sb.toString())
         }
       } catch (e: Exception) {
-        Result.failure(e)
+        Result.failure(IllegalStateException(NetworkHealthHelper.formatReadableNetworkError(e, "GitHub")))
       }
     }
 
@@ -647,7 +650,7 @@ class GitHubApiClient(
   ): GitHubValidationResult {
     return try {
       val req = buildAuthorizedRequest(url, token).get().build()
-      httpClient.newCall(req).execute().use { resp ->
+      NetworkHealthHelper.executeWithTransientRetry(httpClient, req).use { resp ->
         val body = resp.body?.string().orEmpty()
         if (resp.isSuccessful) {
           onSuccess(resp.code, body)
@@ -656,75 +659,108 @@ class GitHubApiClient(
         }
       }
     } catch (e: Exception) {
-      GitHubValidationResult.Invalid(e.message ?: "Network connection failed.")
+      GitHubValidationResult.Invalid(NetworkHealthHelper.formatReadableNetworkError(e, "GitHub"))
+    }
+  }
+
+  private fun executeMutationWithPreConnectRetry(req: Request): okhttp3.Response {
+    return try {
+      httpClient.newCall(req).execute()
+    } catch (e: Exception) {
+      if (e is UnknownHostException || e is ConnectException) {
+        Thread.sleep(450L)
+        httpClient.newCall(req).execute()
+      } else {
+        throw e
+      }
     }
   }
 
   private fun getJson(url: String, token: String): Result<JSONObject> {
-    val req = buildAuthorizedRequest(url, token).get().build()
-    httpClient.newCall(req).execute().use { resp ->
-      val body = resp.body?.string().orEmpty()
-      if (!resp.isSuccessful) {
-        return Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+    return try {
+      val req = buildAuthorizedRequest(url, token).get().build()
+      NetworkHealthHelper.executeWithTransientRetry(httpClient, req).use { resp ->
+        val body = resp.body?.string().orEmpty()
+        if (!resp.isSuccessful) {
+          return Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+        }
+        Result.success(if (body.isBlank()) JSONObject() else JSONObject(body))
       }
-      return Result.success(JSONObject(body))
+    } catch (e: Exception) {
+      Result.failure(IllegalStateException(NetworkHealthHelper.formatReadableNetworkError(e, "GitHub")))
     }
   }
 
   private fun postJson(url: String, token: String, payload: JSONObject): Result<JSONObject> {
-    val req =
-      buildAuthorizedRequest(url, token)
-        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-        .build()
-    httpClient.newCall(req).execute().use { resp ->
-      val body = resp.body?.string().orEmpty()
-      if (!resp.isSuccessful) {
-        return Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+    return try {
+      val req =
+        buildAuthorizedRequest(url, token)
+          .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+          .build()
+      executeMutationWithPreConnectRetry(req).use { resp ->
+        val body = resp.body?.string().orEmpty()
+        if (!resp.isSuccessful) {
+          return Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+        }
+        Result.success(if (body.isBlank()) JSONObject() else JSONObject(body))
       }
-      return Result.success(if (body.isBlank()) JSONObject() else JSONObject(body))
+    } catch (e: Exception) {
+      Result.failure(IllegalStateException(NetworkHealthHelper.formatReadableNetworkError(e, "GitHub")))
     }
   }
 
   private fun postEmpty(url: String, token: String, payload: JSONObject): Result<Unit> {
-    val req =
-      buildAuthorizedRequest(url, token)
-        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-        .build()
-    httpClient.newCall(req).execute().use { resp ->
-      val body = resp.body?.string().orEmpty()
-      return if (resp.isSuccessful) {
-        Result.success(Unit)
-      } else {
-        Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+    return try {
+      val req =
+        buildAuthorizedRequest(url, token)
+          .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+          .build()
+      executeMutationWithPreConnectRetry(req).use { resp ->
+        val body = resp.body?.string().orEmpty()
+        if (resp.isSuccessful) {
+          Result.success(Unit)
+        } else {
+          Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+        }
       }
+    } catch (e: Exception) {
+      Result.failure(IllegalStateException(NetworkHealthHelper.formatReadableNetworkError(e, "GitHub")))
     }
   }
 
   private fun patchJson(url: String, token: String, payload: JSONObject): Result<JSONObject> {
-    val req =
-      buildAuthorizedRequest(url, token)
-        .patch(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-        .build()
-    httpClient.newCall(req).execute().use { resp ->
-      val body = resp.body?.string().orEmpty()
-      if (!resp.isSuccessful) {
-        return Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+    return try {
+      val req =
+        buildAuthorizedRequest(url, token)
+          .patch(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+          .build()
+      executeMutationWithPreConnectRetry(req).use { resp ->
+        val body = resp.body?.string().orEmpty()
+        if (!resp.isSuccessful) {
+          return Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+        }
+        Result.success(if (body.isBlank()) JSONObject() else JSONObject(body))
       }
-      return Result.success(if (body.isBlank()) JSONObject() else JSONObject(body))
+    } catch (e: Exception) {
+      Result.failure(IllegalStateException(NetworkHealthHelper.formatReadableNetworkError(e, "GitHub")))
     }
   }
 
   private fun putJson(url: String, token: String, payload: JSONObject): Result<JSONObject> {
-    val req =
-      buildAuthorizedRequest(url, token)
-        .put(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-        .build()
-    httpClient.newCall(req).execute().use { resp ->
-      val body = resp.body?.string().orEmpty()
-      if (!resp.isSuccessful) {
-        return Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+    return try {
+      val req =
+        buildAuthorizedRequest(url, token)
+          .put(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+          .build()
+      executeMutationWithPreConnectRetry(req).use { resp ->
+        val body = resp.body?.string().orEmpty()
+        if (!resp.isSuccessful) {
+          return Result.failure(IllegalStateException(parseGitHubError(body, resp.code)))
+        }
+        Result.success(if (body.isBlank()) JSONObject() else JSONObject(body))
       }
-      return Result.success(if (body.isBlank()) JSONObject() else JSONObject(body))
+    } catch (e: Exception) {
+      Result.failure(IllegalStateException(NetworkHealthHelper.formatReadableNetworkError(e, "GitHub")))
     }
   }
 

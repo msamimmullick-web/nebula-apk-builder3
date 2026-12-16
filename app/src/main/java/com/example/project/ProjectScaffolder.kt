@@ -265,8 +265,66 @@ object ProjectScaffolder {
           updatedScaffold.none { it.relativePath == bin.relativePath }
         }
 
-    return project.copy(packageName = detectedPackage, files = merged.sortedBy { it.relativePath })
+    return ensureNetworkPermissionsIfUsed(
+      project.copy(packageName = detectedPackage, files = merged.sortedBy { it.relativePath }),
+    )
   }
+
+  /**
+   * Automatically ensures `android.permission.INTERNET` and `ACCESS_NETWORK_STATE` are present in
+   * the project's AndroidManifest.xml whenever any source file uses WebView, HTTP clients, sockets,
+   * or URLs, preventing "No internet connection" / ERR_INTERNET_DISCONNECTED in built APKs.
+   */
+  fun ensureNetworkPermissionsIfUsed(project: AndroidProject): AndroidProject {
+    val usesNetwork =
+      project.template == ProjectTemplate.WEBVIEW_APP ||
+        project.template == ProjectTemplate.API_CLIENT ||
+        project.files.any { f ->
+          !f.isBinary &&
+            (f.relativePath.endsWith(".kt") || f.relativePath.endsWith(".java")) &&
+            NETWORK_API_USAGE_REGEX.containsMatchIn(f.content)
+        }
+    if (!usesNetwork) return project
+
+    val manifestFile =
+      project.files.firstOrNull { it.relativePath == "app/src/main/AndroidManifest.xml" }
+        ?: return project
+    val hasInternet = manifestFile.content.contains("android.permission.INTERNET")
+    val hasNetState = manifestFile.content.contains("android.permission.ACCESS_NETWORK_STATE")
+    if (hasInternet && hasNetState) return project
+
+    val additions =
+      buildString {
+        if (!hasInternet) {
+          append("    <uses-permission android:name=\"android.permission.INTERNET\" />\n")
+        }
+        if (!hasNetState) {
+          append("    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n")
+        }
+      }
+
+    val manifestTagMatch = Regex("""<manifest\b[^>]*>""").find(manifestFile.content) ?: return project
+    val insertPos = manifestTagMatch.range.last + 1
+    val updatedXml =
+      buildString {
+        append(manifestFile.content, 0, insertPos)
+        append('\n')
+        append(additions)
+        append(manifestFile.content, insertPos, manifestFile.content.length)
+      }
+    if (updatedXml == manifestFile.content) return project
+
+    val updatedFiles =
+      project.files.map { f ->
+        if (f.relativePath == manifestFile.relativePath) f.copy(content = updatedXml) else f
+      }
+    return project.copy(files = updatedFiles)
+  }
+
+  private val NETWORK_API_USAGE_REGEX =
+    Regex(
+      """\b(WebView|WebViewClient|HttpURLConnection|HttpsURLConnection|OkHttpClient|Retrofit|URL\(|Socket\(|ServerSocket\(|DownloadManager|MediaPlayer)\b|https?://""",
+    )
 
   fun extractPackageName(source: String): String? {
     val match =
@@ -830,6 +888,8 @@ object ProjectScaffolder {
           """
           val webView = WebView(this)
           webView.settings.javaScriptEnabled = true
+          webView.settings.domStorageEnabled = true
+          webView.settings.loadsImagesAutomatically = true
           webView.webViewClient = WebViewClient()
           webView.loadUrl("https://developer.android.com")
           setContentView(webView)
@@ -997,7 +1057,7 @@ object ProjectScaffolder {
   private fun generateManifestXml(config: ProjectCreationConfig): String {
     val internetPerm =
       if (config.template == ProjectTemplate.WEBVIEW_APP || config.template == ProjectTemplate.API_CLIENT) {
-        "\n    <uses-permission android:name=\"android.permission.INTERNET\" />\n"
+        "\n    <uses-permission android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n"
       } else {
         ""
       }

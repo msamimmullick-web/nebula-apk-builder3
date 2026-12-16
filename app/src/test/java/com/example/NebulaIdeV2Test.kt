@@ -819,4 +819,72 @@ class NebulaIdeV2Test {
     assertTrue(badReport.errors.any { it.contains("Kotlin syntax") })
     assertTrue(badReport.warnings.any { it.contains("androidx.appcompat") })
   }
+
+  @Test
+  fun `network health helper retries transient failures, formats diagnostics, and scaffolder auto-adds internet permissions`() =
+    runBlocking {
+      // 1. Offline interface diagnostic message
+      val offlineMsg =
+        com.example.network.NetworkHealthHelper.formatReadableNetworkError(
+          error = java.net.UnknownHostException("api.github.com"),
+          serviceName = "GitHub",
+          hasInternetInterface = false,
+        )
+      assertTrue(offlineMsg.contains("No internet connection", ignoreCase = true))
+
+      // 2. Online DNS diagnostic message
+      val dnsMsg =
+        com.example.network.NetworkHealthHelper.formatReadableNetworkError(
+          error = java.net.UnknownHostException("api.github.com"),
+          serviceName = "GitHub",
+          hasInternetInterface = true,
+        )
+      assertTrue(dnsMsg.contains("DNS", ignoreCase = true))
+
+      // 3. GitHubApiClient returns failure Result instead of throwing uncaught IOException
+      val gh = GitHubApiClient(apiBaseUrl = "http://127.0.0.1:1")
+      val ghCfg =
+        GitHubConfig(
+          personalAccessToken = "tok",
+          repositoryOwner = "u",
+          repositoryName = "r",
+          branchName = "main",
+        )
+      val dispatchRes = gh.triggerWorkflowDispatch(ghCfg, "DemoApp")
+      assertTrue(dispatchRes.isFailure)
+
+      // 4. ProjectScaffolder auto-injects INTERNET & ACCESS_NETWORK_STATE when WebView/HTTP is used
+      val baseFiles =
+        ProjectScaffolder.createProjectFiles(
+          ProjectCreationConfig(
+            name = "WebDemo",
+            packageName = "com.web.demo",
+            applicationId = "com.web.demo",
+            mode = ProjectMode.SINGLE_JAVA,
+            language = ProgrammingLanguage.JAVA,
+          ),
+        ).map { f ->
+          if (f.relativePath.endsWith("MainActivity.java")) {
+            f.copy(
+              content =
+                "package com.web.demo;\nimport android.webkit.WebView;\npublic class MainActivity { WebView w; }",
+            )
+          } else {
+            f
+          }
+        }
+      val proj =
+        com.example.project.AndroidProject(
+          id = "net-perm-test",
+          name = "WebDemo",
+          packageName = "com.web.demo",
+          mode = ProjectMode.SINGLE_JAVA,
+          files = baseFiles,
+        )
+      val enriched = ProjectScaffolder.ensureNetworkPermissionsIfUsed(proj)
+      val manifest =
+        enriched.files.first { it.relativePath == "app/src/main/AndroidManifest.xml" }.content
+      assertTrue(manifest.contains("android.permission.INTERNET"))
+      assertTrue(manifest.contains("android.permission.ACCESS_NETWORK_STATE"))
+    }
 }
