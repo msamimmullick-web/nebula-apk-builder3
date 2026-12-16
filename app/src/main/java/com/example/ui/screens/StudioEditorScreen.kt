@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.FormatIndentIncrease
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
@@ -41,7 +42,6 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.FolderOpen
@@ -796,7 +796,7 @@ private fun FileExplorerPanel(
             Text("AUTO", style = MaterialTheme.typography.labelSmall, color = glass.textMuted)
           } else {
             IconButton(onClick = { onRenameFileClick(f.relativePath) }, modifier = Modifier.size(28.dp)) {
-              Icon(Icons.Filled.DriveFileMove, contentDescription = "Rename/Move ${f.fileName}", tint = glass.textMuted, modifier = Modifier.size(15.dp))
+              Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = "Rename/Move ${f.fileName}", tint = glass.textMuted, modifier = Modifier.size(15.dp))
             }
             IconButton(onClick = { onDuplicateFile(f.relativePath) }, modifier = Modifier.size(28.dp)) {
               Icon(Icons.Filled.ContentCopy, contentDescription = "Duplicate ${f.fileName}", tint = glass.textMuted, modifier = Modifier.size(15.dp))

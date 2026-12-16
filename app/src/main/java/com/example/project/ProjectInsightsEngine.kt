@@ -362,7 +362,7 @@ object ProjectInsightsEngine {
         ApkArchiveDetails(
           fileName = apkFile.name,
           fileSizeBytes = apkFile.length(),
-          packageName = pkgInfo.packageName ?: "Unknown",
+          packageName = pkgInfo.packageName.ifBlank { "Unknown" },
           versionName = pkgInfo.versionName ?: "1.0",
           versionCode = verCode,
           minSdk = minSdk,
