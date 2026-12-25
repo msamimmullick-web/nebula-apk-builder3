@@ -95,7 +95,10 @@ fun ProjectsScreen(
   hasAiKey: Boolean = false,
   aiProjectDraftState: AiProjectDraftState = AiProjectDraftState(),
   workspaceFolderLabel: String = "",
+  lastUploadedProjectId: String? = null,
   onPickWorkspaceFolder: () -> Unit = {},
+  onNavigateUpload: () -> Unit = {},
+  onAddGsonToProject: (String) -> Unit = {},
   onGenerateAiProjectBlueprint: (String, ProgrammingLanguage, Int, Int, Int) -> Unit = { _, _, _, _, _ -> },
   onClearAiProjectDraft: () -> Unit = {},
 ) {
@@ -169,12 +172,18 @@ fun ProjectsScreen(
 
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
-              onClick = { importLauncher.launch(arrayOf("application/zip", "*/*")) },
-              modifier = Modifier.weight(1f).testTag("import_zip_button"),
+              onClick = onNavigateUpload,
+              modifier = Modifier.weight(1f).testTag("projects_upload_shortcut_button"),
             ) {
               Icon(Icons.Filled.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
-              Text("Import ZIP", style = MaterialTheme.typography.labelMedium)
+              Text("Upload", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            }
+            OutlinedButton(
+              onClick = { importLauncher.launch(arrayOf("application/zip", "*/*")) },
+              modifier = Modifier.weight(1f).testTag("import_zip_button"),
+            ) {
+              Text("ZIP", style = MaterialTheme.typography.labelMedium, maxLines = 1)
             }
             OutlinedButton(
               onClick = { exportLauncher.launch("NebulaProject.zip") },
@@ -182,7 +191,7 @@ fun ProjectsScreen(
             ) {
               Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
-              Text("Export ZIP", style = MaterialTheme.typography.labelMedium)
+              Text("Export", style = MaterialTheme.typography.labelMedium, maxLines = 1)
             }
             OutlinedButton(
               onClick = { showBackupsDialog = true },
@@ -190,7 +199,7 @@ fun ProjectsScreen(
             ) {
               Icon(Icons.Filled.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
-              Text("Backups", style = MaterialTheme.typography.labelMedium)
+              Text("Backups", style = MaterialTheme.typography.labelMedium, maxLines = 1)
             }
           }
 
@@ -250,17 +259,33 @@ fun ProjectsScreen(
                 color = glass.textMuted,
               )
             }
-            if (isActive) {
-              Surface(
-                color = glass.primaryNeon.copy(alpha = 0.16f),
-                shape = RoundedCornerShape(8.dp),
-              ) {
-                Text(
-                  "ACTIVE",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = glass.primaryNeon,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+              if (proj.id == lastUploadedProjectId) {
+                Surface(
+                  color = com.example.ui.theme.NeonGreen.copy(alpha = 0.16f),
+                  shape = RoundedCornerShape(8.dp),
+                ) {
+                  Text(
+                    "UPLOADED",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = com.example.ui.theme.NeonGreen,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                  )
+                }
+              }
+              if (isActive) {
+                Surface(
+                  color = glass.primaryNeon.copy(alpha = 0.16f),
+                  shape = RoundedCornerShape(8.dp),
+                ) {
+                  Text(
+                    "ACTIVE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = glass.primaryNeon,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                  )
+                }
               }
             }
           }
@@ -282,7 +307,13 @@ fun ProjectsScreen(
             ) {
               Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
-              Text("Open in Studio")
+              Text("Open in Studio", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+              onClick = { onAddGsonToProject(proj.id) },
+              modifier = Modifier.testTag("add_gson_project_${proj.name}"),
+            ) {
+              Text("+ Gson", style = MaterialTheme.typography.labelMedium, maxLines = 1)
             }
             IconButton(onClick = { renameTarget = proj }) {
               Icon(Icons.Filled.DriveFileRenameOutline, contentDescription = "Rename project", tint = glass.textSecondary)

@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.net.Uri
 import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -47,7 +48,9 @@ import com.example.project.ProjectMode
 import com.example.project.ProjectRepository
 import com.example.project.ProjectScaffolder
 import com.example.project.ProjectSummary
+import com.example.project.SafStorageSyncHelper
 import com.example.project.SdkCatalogRepository
+import com.example.project.SmartProjectImporter
 import com.example.security.AiProviderKind
 import com.example.security.ConfigSource
 import com.example.security.GitHubConfig
@@ -593,9 +596,264 @@ class NebulaIdeViewModel(application: Application) : AndroidViewModel(applicatio
       val res = projectRepo.importProjectFromZip(projectName, inputStream)
       res.onSuccess { imported ->
         openProjectInEditor(imported)
+        _uiState.update { it.copy(lastUploadedProjectId = imported.id) }
         showMessage("Imported ${imported.name} (${imported.files.size} files)")
       }.onFailure { err ->
         showMessage("Import failed: ${err.message}")
+      }
+    }
+  }
+
+  fun uploadProjectFromZipUri(uri: Uri) {
+    viewModelScope.launch {
+      saveActiveProjectIfDirty()
+      val context = getApplication<Application>()
+      val displayName =
+        withContext(Dispatchers.IO) {
+          SafStorageSyncHelper.resolveDisplayNameFromUri(context, uri, "UploadedApp.zip")
+        }
+      val totalBytes =
+        withContext(Dispatchers.IO) {
+          SafStorageSyncHelper.resolveFileSizeFromUri(context, uri)
+        }
+      val cleanProjectTitle = displayName.removeSuffix(".zip").ifBlank { "UploadedApp" }
+      startUploadFlow(sourceLabel = "ZIP Archive • $displayName") { onProgress ->
+        val stream =
+          withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri) }
+            ?: return@startUploadFlow Result.failure(IllegalStateException("Could not open selected ZIP file."))
+        stream.use { inp ->
+          projectRepo.importProjectFromZipWithProgress(
+            projectName = cleanProjectTitle,
+            inputStream = inp,
+            estimatedTotalBytes = totalBytes,
+            workspaceTreeUri = preferences.value.externalWorkspaceTreeUri.ifBlank { null },
+            onProgress = onProgress,
+          )
+        }
+      }
+    }
+  }
+
+  fun uploadProjectFromFolderUri(treeUri: Uri) {
+    viewModelScope.launch {
+      saveActiveProjectIfDirty()
+      val folderName =
+        treeUri.lastPathSegment
+          ?.substringAfterLast(':')
+          ?.substringAfterLast('/')
+          ?.ifBlank { "UploadedFolderApp" }
+          ?: "UploadedFolderApp"
+      startUploadFlow(sourceLabel = "My Files Folder • $folderName") { onProgress ->
+        projectRepo.importProjectFromSafFolder(
+          treeUri = treeUri,
+          folderDisplayName = folderName,
+          workspaceTreeUri = preferences.value.externalWorkspaceTreeUri.ifBlank { null },
+          onProgress = onProgress,
+        )
+      }
+    }
+  }
+
+  fun uploadSourceFilesFromUris(uris: List<Uri>) {
+    if (uris.isEmpty()) return
+    viewModelScope.launch {
+      saveActiveProjectIfDirty()
+      startUploadFlow(sourceLabel = "${uris.size} Selected Source File(s)") { onProgress ->
+        projectRepo.importProjectFromSourceUris(
+          uris = uris,
+          workspaceTreeUri = preferences.value.externalWorkspaceTreeUri.ifBlank { null },
+          onProgress = onProgress,
+        )
+      }
+    }
+  }
+
+  private suspend fun startUploadFlow(
+    sourceLabel: String,
+    block: suspend (onProgress: (ProjectRepository.UploadProgressUpdate) -> Unit) -> Result<AndroidProject>,
+  ) {
+    _uiState.update {
+      it.copy(
+        uploadState =
+          ProjectUploadState(
+            isUploading = true,
+            progress = 0.05f,
+            stageLabel = "Preparing upload from My Files...",
+            sourceLabel = sourceLabel,
+          ),
+      )
+    }
+    var lastBytes = 0L
+    val result =
+      block { update ->
+        lastBytes = update.processedBytes.coerceAtLeast(lastBytes)
+        _uiState.update {
+          it.copy(
+            uploadState =
+              it.uploadState.copy(
+                isUploading = true,
+                progress = update.progress,
+                processedFiles = update.processedFiles,
+                totalFiles = update.totalFiles,
+                processedBytes = update.processedBytes,
+                totalBytes = update.totalBytes,
+                currentFileName = update.currentFileName,
+                stageLabel = update.stageLabel,
+                sourceLabel = sourceLabel,
+                isCompleted = false,
+                errorMessage = null,
+              ),
+          )
+        }
+      }
+    result
+      .onSuccess { imported ->
+        openProjectInEditor(imported)
+        _uiState.update { state ->
+          state.copy(
+            lastUploadedProjectId = imported.id,
+            uploadState =
+              ProjectUploadState(
+                isUploading = false,
+                progress = 1f,
+                processedFiles = imported.files.size,
+                totalFiles = imported.files.size,
+                processedBytes = lastBytes,
+                totalBytes = lastBytes,
+                currentFileName = imported.name,
+                stageLabel = "Done! Added to Projects list",
+                sourceLabel = sourceLabel,
+                isCompleted = true,
+                importedProject = imported,
+              ),
+          )
+        }
+        if (preferences.value.buildNotificationsEnabled) {
+          BuildNotificationHelper.notifyProjectUploadCompleted(
+            context = getApplication(),
+            projectName = imported.name,
+            fileCount = imported.files.size,
+            languageLabel = imported.programmingLanguage.label,
+          )
+        }
+        showMessage("Uploaded ${imported.name} (${imported.files.size} files) to Projects list")
+      }
+      .onFailure { err ->
+        _uiState.update {
+          it.copy(
+            uploadState =
+              it.uploadState.copy(
+                isUploading = false,
+                isCompleted = false,
+                errorMessage = err.message ?: "Upload failed.",
+                stageLabel = "Upload failed",
+              ),
+          )
+        }
+        showMessage("Upload failed: ${err.message}")
+      }
+  }
+
+  fun resetUploadState() {
+    _uiState.update { it.copy(uploadState = ProjectUploadState()) }
+  }
+
+  fun addGsonDependencyToProject(
+    projectId: String,
+    includeRetrofitConverter: Boolean = false,
+  ) {
+    viewModelScope.launch {
+      if (_uiState.value.activeProject?.id == projectId) {
+        saveActiveProjectIfDirty()
+      }
+      val workspaceUri = preferences.value.externalWorkspaceTreeUri.ifBlank { null }
+      val res = projectRepo.addGsonDependencyToProject(projectId, includeRetrofitConverter, workspaceUri)
+      res.onSuccess { (updated, added) ->
+        syncUpdatedProjectIntoUiStateIfActive(updated)
+        showMessage(
+          if (added) "Added Gson (com.google.code.gson:gson:2.11.0) to ${updated.name}"
+          else "Gson dependency is already present in ${updated.name}",
+        )
+      }.onFailure { err ->
+        showMessage("Failed to add Gson: ${err.message}")
+      }
+    }
+  }
+
+  fun addJsonFileToProject(
+    projectId: String,
+    fileName: String,
+    jsonContent: String,
+    placeInAssets: Boolean = true,
+  ) {
+    viewModelScope.launch {
+      if (_uiState.value.activeProject?.id == projectId) {
+        saveActiveProjectIfDirty()
+      }
+      val workspaceUri = preferences.value.externalWorkspaceTreeUri.ifBlank { null }
+      val res = projectRepo.addJsonFileToProject(projectId, fileName, jsonContent, placeInAssets, workspaceUri)
+      res.onSuccess { updated ->
+        syncUpdatedProjectIntoUiStateIfActive(updated)
+        val cleanName = if (fileName.lowercase().endsWith(".json")) fileName else "$fileName.json"
+        showMessage("Added $cleanName into ${updated.name}")
+      }.onFailure { err ->
+        showMessage("Failed to add JSON file: ${err.message}")
+      }
+    }
+  }
+
+  fun importJsonUriToProject(
+    projectId: String,
+    uri: Uri,
+    placeInAssets: Boolean = true,
+  ) {
+    viewModelScope.launch {
+      val context = getApplication<Application>()
+      val payload =
+        withContext(Dispatchers.IO) {
+          val name = SafStorageSyncHelper.resolveDisplayNameFromUri(context, uri, "config.json")
+          val text = context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+          if (text == null) null else name to text
+        }
+      if (payload == null) {
+        showMessage("Could not read selected JSON file.")
+        return@launch
+      }
+      addJsonFileToProject(
+        projectId = projectId,
+        fileName = payload.first,
+        jsonContent = payload.second,
+        placeInAssets = placeInAssets,
+      )
+    }
+  }
+
+  private fun syncUpdatedProjectIntoUiStateIfActive(updated: AndroidProject) {
+    if (_uiState.value.activeProject?.id == updated.id) {
+      val fileMap = updated.files.associateBy { it.relativePath }
+      _uiState.update { state ->
+        state.copy(
+          activeProject = updated,
+          openTabs =
+            state.openTabs.map { tab ->
+              val updatedFile = fileMap[tab.relativePath]
+              if (updatedFile != null && !updatedFile.isBinary && updatedFile.content != tab.content) {
+                tab.copy(
+                  content = updatedFile.content,
+                  isDirty = false,
+                  diagnostics = ProjectScaffolder.analyzeFile(updatedFile),
+                )
+              } else {
+                tab
+              }
+            },
+        )
+      }
+      refreshInsights(updated)
+    }
+    if (_uiState.value.uploadState.importedProject?.id == updated.id) {
+      _uiState.update { state ->
+        state.copy(uploadState = state.uploadState.copy(importedProject = updated))
       }
     }
   }

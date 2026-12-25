@@ -17,6 +17,7 @@ import com.example.R
 object BuildNotificationHelper {
   private const val CHANNEL_BUILD_ID = "nebula_build_status"
   private const val CHANNEL_AI_ID = "nebula_ai_status"
+  private const val CHANNEL_UPLOAD_ID = "nebula_project_uploads"
   const val EXTRA_NAV_ROUTE = "nebula_extra_nav_route"
 
   fun notifyBuildStarted(
@@ -77,6 +78,26 @@ object BuildNotificationHelper {
     NotificationManagerCompat.from(context).notify(2048, notification)
   }
 
+  fun notifyProjectUploadCompleted(
+    context: Context,
+    projectName: String,
+    fileCount: Int,
+    languageLabel: String,
+  ) {
+    if (!hasPermission(context)) return
+    ensureChannels(context)
+    val notification =
+      NotificationCompat.Builder(context, CHANNEL_UPLOAD_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle("Project Uploaded: $projectName")
+        .setContentText("$fileCount files • $languageLabel • Ready in Projects list")
+        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+        .setContentIntent(createOpenIntent(context, "projects"))
+        .setAutoCancel(true)
+        .build()
+    NotificationManagerCompat.from(context).notify(projectName.hashCode() + 3072, notification)
+  }
+
   private fun createOpenIntent(context: Context, route: String): PendingIntent {
     val intent =
       Intent(context, MainActivity::class.java).apply {
@@ -119,6 +140,15 @@ object BuildNotificationHelper {
           NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
           description = "Notifications when AI code generation completes"
+        },
+      )
+      manager.createNotificationChannel(
+        NotificationChannel(
+          CHANNEL_UPLOAD_ID,
+          "Project Uploads & Imports",
+          NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+          description = "Notifications when uploaded project files or source code finish importing"
         },
       )
     }

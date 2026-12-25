@@ -493,7 +493,7 @@ fun SettingsScreen(
             OutlinedButton(onClick = { showAboutDialog = true }) {
               Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
-              Text("About 2.0")
+              Text("About 3.0")
             }
           }
           OutlinedButton(
@@ -598,10 +598,11 @@ fun SettingsScreen(
   if (showAboutDialog) {
     AlertDialog(
       onDismissRequest = { showAboutDialog = false },
-      title = { Text("Nebula IDE 2.0 Ultimate") },
+      title = { Text("Nebula IDE 3.0") },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text("Version: 2.0 (Android Kotlin & Java Studio)")
+          Text("Version: 3.0 (Android Kotlin & Java Studio)")
+          Text("• Smart My Files Project & Source Code Uploader + Gson/JSON Tools")
           Text("• Multi-file Kotlin, Java, XML, Gradle & Asset Editor")
           Text("• Dynamic Android SDK Catalog & Adaptive App Icon Generator")
           Text("• GitHub-Only Cloud APK Builder (Debug & Release)")

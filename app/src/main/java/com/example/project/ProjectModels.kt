@@ -103,6 +103,8 @@ data class ProjectCreationConfig(
   val versionName: String = "1.0.0",
   val versionCode: Int = 1,
   val description: String = "Android application built with Nebula IDE 2.0",
+  val includeInternetPermission: Boolean = false,
+  val allowCleartextTraffic: Boolean = false,
   val initialFiles: List<ProjectFile> = emptyList(),
 )
 

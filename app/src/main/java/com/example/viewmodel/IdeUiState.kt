@@ -135,6 +135,21 @@ data class AiProjectDraftState(
   val blueprint: AiProjectBlueprint? = null,
 )
 
+data class ProjectUploadState(
+  val isUploading: Boolean = false,
+  val progress: Float = 0f,
+  val processedFiles: Int = 0,
+  val totalFiles: Int = 0,
+  val processedBytes: Long = 0L,
+  val totalBytes: Long = 0L,
+  val currentFileName: String = "",
+  val stageLabel: String = "",
+  val sourceLabel: String = "",
+  val isCompleted: Boolean = false,
+  val importedProject: AndroidProject? = null,
+  val errorMessage: String? = null,
+)
+
 data class IdeUiState(
   val activeProject: AndroidProject? = null,
   val openTabs: List<EditorTabState> = emptyList(),
@@ -154,6 +169,8 @@ data class IdeUiState(
   val insightsState: ProjectInsightsState = ProjectInsightsState(),
   val sdkCatalogState: SdkCatalogState = SdkCatalogState(),
   val aiProjectDraftState: AiProjectDraftState = AiProjectDraftState(),
+  val uploadState: ProjectUploadState = ProjectUploadState(),
+  val lastUploadedProjectId: String? = null,
   val voiceAvailableVoices: List<VoiceOption> = emptyList(),
   val isVoiceSpeaking: Boolean = false,
   val lastPreAiFilesSnapshot: List<ProjectFile>? = null,

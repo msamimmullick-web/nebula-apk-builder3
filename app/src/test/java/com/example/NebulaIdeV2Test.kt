@@ -886,5 +886,163 @@ class NebulaIdeV2Test {
         enriched.files.first { it.relativePath == "app/src/main/AndroidManifest.xml" }.content
       assertTrue(manifest.contains("android.permission.INTERNET"))
       assertTrue(manifest.contains("android.permission.ACCESS_NETWORK_STATE"))
+
+      // 5. ProjectCreationConfig internet & cleartext flags configure manifest during creation
+      val configuredFiles =
+        ProjectScaffolder.createProjectFiles(
+          ProjectCreationConfig(
+            name = "NetReadyApp",
+            packageName = "com.net.ready",
+            applicationId = "com.net.ready",
+            includeInternetPermission = true,
+            allowCleartextTraffic = true,
+          ),
+        )
+      val cfgManifest =
+        configuredFiles.first { it.relativePath == "app/src/main/AndroidManifest.xml" }.content
+      assertTrue(cfgManifest.contains("android.permission.INTERNET"))
+      assertTrue(cfgManifest.contains("android.permission.ACCESS_NETWORK_STATE"))
+      assertTrue(cfgManifest.contains("android:usesCleartextTraffic=\"true\""))
+    }
+
+  @Test
+  fun `smart uploader parses standalone sources and zip with progress, backfills scaffold, and injects gson or json into any project`() =
+    runBlocking {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val repo = ProjectRepository(context)
+
+      // 1. Standalone raw source files uploaded from My Files without directory hierarchy
+      val rawSourceFiles =
+        listOf(
+          ProjectFile(
+            relativePath = "MainActivity.kt",
+            content =
+              """
+              package com.custom.uploaded
+              import android.app.Activity
+              import android.os.Bundle
+              import android.webkit.WebView
+              class MainActivity : Activity() {
+                  override fun onCreate(savedInstanceState: Bundle?) {
+                      super.onCreate(savedInstanceState)
+                      val w = WebView(this)
+                      setContentView(w)
+                  }
+              }
+              """.trimIndent(),
+          ),
+          ProjectFile(
+            relativePath = "strings.xml",
+            content = "<resources><string name=\"app_name\">UploadedDemo</string></resources>",
+          ),
+          ProjectFile(
+            relativePath = "activity_main.xml",
+            content = "<LinearLayout xmlns:android=\"http://schemas.android.com/apk/res/android\" android:layout_width=\"match_parent\" android:layout_height=\"match_parent\" />",
+          ),
+          ProjectFile(
+            relativePath = "google-services.json",
+            content = "{\"project_info\":{\"project_id\":\"demo-123\"}}",
+          ),
+          ProjectFile(
+            relativePath = "feed_items.json",
+            content = "[{\"id\":1,\"name\":\"Alpha\"}]",
+          ),
+        )
+
+      val smartProject =
+        com.example.project.SmartProjectImporter.buildSmartProject(
+          fallbackName = "FallbackName",
+          rawFiles = rawSourceFiles,
+          externalProjectsRootDir = repo.externalProjectsRootDir,
+          allocateFolderName = { repo.sanitizeFolderName(it) },
+        )
+
+      assertEquals("UploadedDemo", smartProject.name)
+      assertEquals("com.custom.uploaded", smartProject.packageName)
+      assertEquals(ProgrammingLanguage.KOTLIN, smartProject.programmingLanguage)
+      assertTrue(smartProject.files.any { it.relativePath == "app/src/main/java/com/custom/uploaded/MainActivity.kt" })
+      assertTrue(smartProject.files.any { it.relativePath == "app/src/main/res/layout/activity_main.xml" })
+      assertTrue(smartProject.files.any { it.relativePath == "app/google-services.json" })
+      assertTrue(smartProject.files.any { it.relativePath == "app/src/main/assets/feed_items.json" })
+      // Backfilled missing core files + auto internet permission for WebView usage
+      assertTrue(smartProject.files.any { it.relativePath == "app/build.gradle" })
+      val autoManifest = smartProject.files.first { it.relativePath == "app/src/main/AndroidManifest.xml" }.content
+      assertTrue(autoManifest.contains("android.permission.INTERNET"))
+      assertTrue(ProjectScaffolder.validateProject(smartProject).isEmpty())
+
+      // 2. Inject Gson dependency into both Groovy and Kotlin DSL projects (and confirm idempotence)
+      val (withGsonGroovy, addedGroovy) =
+        com.example.project.SmartProjectImporter.injectGsonDependency(smartProject, includeRetrofitGsonConverter = true)
+      assertTrue(addedGroovy)
+      val groovyGradle = withGsonGroovy.files.first { it.relativePath == "app/build.gradle" }.content
+      assertTrue(groovyGradle.contains("com.google.code.gson:gson:2.11.0"))
+      assertTrue(groovyGradle.contains("com.squareup.retrofit2:converter-gson:2.11.0"))
+
+      val (_, addedAgain) =
+        com.example.project.SmartProjectImporter.injectGsonDependency(withGsonGroovy, includeRetrofitGsonConverter = true)
+      assertFalse("Duplicate Gson injection should be skipped cleanly", addedAgain)
+
+      val ktsProject =
+        withGsonGroovy.copy(
+          files =
+            listOf(
+              ProjectFile(
+                relativePath = "app/build.gradle.kts",
+                content =
+                  """
+                  android { compileSdk = 36 }
+                  dependencies {
+                      implementation("androidx.core:core-ktx:1.15.0")
+                  }
+                  """.trimIndent(),
+              ),
+            ),
+        )
+      val (withGsonKts, addedKts) = com.example.project.SmartProjectImporter.injectGsonDependency(ktsProject)
+      assertTrue(addedKts)
+      assertTrue(
+        withGsonKts.files.first { it.relativePath == "app/build.gradle.kts" }.content
+          .contains("implementation(\"com.google.code.gson:gson:2.11.0\")"),
+      )
+
+      // 3. Add custom JSON file via SmartProjectImporter
+      val withCustomJson =
+        com.example.project.SmartProjectImporter.addOrReplaceJsonFile(
+          project = withGsonGroovy,
+          rawFileName = "users_config",
+          jsonContent = "{\"role\":\"admin\"}",
+          placeInAssets = true,
+        )
+      assertTrue(withCustomJson.files.any { it.relativePath == "app/src/main/assets/users_config.json" })
+
+      // 4. Repository ZIP upload emits progress callbacks and persists into Projects list
+      val zipBytes =
+        ByteArrayOutputStream().use { bos ->
+          java.util.zip.ZipOutputStream(bos).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("CoolArchive/app/src/main/java/com/zip/app/MainActivity.java"))
+            zos.write("package com.zip.app;\npublic class MainActivity {}\n".toByteArray())
+            zos.closeEntry()
+            zos.putNextEntry(java.util.zip.ZipEntry("CoolArchive/app/src/main/res/values/strings.xml"))
+            zos.write("<resources><string name=\"app_name\">ZipUploadedApp</string></resources>".toByteArray())
+            zos.closeEntry()
+          }
+          bos.toByteArray()
+        }
+
+      val progressStages = mutableListOf<Float>()
+      val zipResult =
+        repo.importProjectFromZipWithProgress(
+          projectName = "CoolArchive",
+          inputStream = zipBytes.inputStream(),
+          estimatedTotalBytes = zipBytes.size.toLong(),
+          onProgress = { progressStages.add(it.progress) },
+        )
+      assertTrue(zipResult.isSuccess)
+      val uploadedProj = zipResult.getOrThrow()
+      assertEquals("ZipUploadedApp", uploadedProj.name)
+      assertEquals("com.zip.app", uploadedProj.packageName)
+      assertTrue(progressStages.isNotEmpty())
+      assertEquals(1f, progressStages.last(), 0.001f)
+      assertTrue(repo.projects.value.any { it.id == uploadedProj.id && it.name == "ZipUploadedApp" })
     }
 }

@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.Home
@@ -65,6 +66,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -82,6 +84,7 @@ import com.example.ui.screens.FirstLaunchGeminiDialog
 import com.example.ui.screens.ProjectsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StudioEditorScreen
+import com.example.ui.screens.UploadProjectScreen
 import com.example.ui.theme.LocalNebulaGlass
 import com.example.ui.theme.NebulaIdeTheme
 import com.example.viewmodel.NebulaIdeViewModel
@@ -90,6 +93,7 @@ import kotlinx.coroutines.delay
 const val ROUTE_DASHBOARD = "dashboard"
 const val ROUTE_STUDIO = "studio"
 const val ROUTE_PROJECTS = "projects"
+const val ROUTE_UPLOAD = "upload"
 const val ROUTE_BUILD = "build"
 const val ROUTE_AI = "ai"
 const val ROUTE_SETTINGS = "settings"
@@ -186,6 +190,7 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
         NavDestination(ROUTE_DASHBOARD, "Home", Icons.Filled.Home),
         NavDestination(ROUTE_STUDIO, "Code", Icons.Filled.Code),
         NavDestination(ROUTE_PROJECTS, "Projects", Icons.Filled.FolderCopy),
+        NavDestination(ROUTE_UPLOAD, "Upload", Icons.Filled.CloudUpload),
         NavDestination(ROUTE_BUILD, "Build", Icons.Filled.Build),
         NavDestination(ROUTE_AI, "AI", Icons.Filled.AutoAwesome),
         NavDestination(ROUTE_SETTINGS, "Settings", Icons.Filled.Settings),
@@ -207,6 +212,8 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
       when (r) {
         ROUTE_BUILD, "build" -> navigateTo(ROUTE_BUILD)
         ROUTE_AI, "ai" -> navigateTo(ROUTE_AI)
+        ROUTE_PROJECTS, "projects" -> navigateTo(ROUTE_PROJECTS)
+        ROUTE_UPLOAD, "upload" -> navigateTo(ROUTE_UPLOAD)
         ROUTE_STUDIO -> navigateTo(ROUTE_STUDIO)
       }
       viewModel.clearPendingNotificationRoute()
@@ -235,7 +242,15 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                     selected = currentRoute == dest.route,
                     onClick = { navigateTo(dest.route) },
                     icon = { Icon(dest.icon, contentDescription = dest.label) },
-                    label = { Text(dest.label, maxLines = 1) },
+                    label = {
+                      Text(
+                        dest.label,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall,
+                      )
+                    },
                     modifier = Modifier.testTag("nav_${dest.route}"),
                   )
                 }
@@ -360,6 +375,16 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                       viewModel.updateActiveProjectSdks(min, compile, target)
                     },
                     onPickWorkspaceFolder = { folderTreePickerLauncher.launch(null) },
+                    onAddGsonDependency = {
+                      uiState.activeProject?.id?.let { id ->
+                        viewModel.addGsonDependencyToProject(id)
+                      }
+                    },
+                    onImportJsonUri = { uri ->
+                      uiState.activeProject?.id?.let { id ->
+                        viewModel.importJsonUriToProject(id, uri)
+                      }
+                    },
                   )
                 }
 
@@ -398,11 +423,41 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                     hasAiKey = hasGeminiKey || configuredProviders.isNotEmpty(),
                     aiProjectDraftState = uiState.aiProjectDraftState,
                     workspaceFolderLabel = prefs.externalWorkspaceLabel,
+                    lastUploadedProjectId = uiState.lastUploadedProjectId,
                     onPickWorkspaceFolder = { folderTreePickerLauncher.launch(null) },
+                    onNavigateUpload = { navigateTo(ROUTE_UPLOAD) },
+                    onAddGsonToProject = { id -> viewModel.addGsonDependencyToProject(id) },
                     onGenerateAiProjectBlueprint = { idea, lang, minSdk, compSdk, targSdk ->
                       viewModel.generateAiProjectBlueprintForCreation(idea, lang, minSdk, compSdk, targSdk)
                     },
                     onClearAiProjectDraft = { viewModel.clearAiProjectBlueprint() },
+                  )
+                }
+
+                composable(ROUTE_UPLOAD) {
+                  UploadProjectScreen(
+                    uploadState = uiState.uploadState,
+                    projects = projects,
+                    activeProjectId = uiState.activeProject?.id,
+                    lastUploadedProjectId = uiState.lastUploadedProjectId,
+                    onUploadZipUri = { uri -> viewModel.uploadProjectFromZipUri(uri) },
+                    onUploadFolderUri = { uri -> viewModel.uploadProjectFromFolderUri(uri) },
+                    onUploadSourceFilesUris = { uris -> viewModel.uploadSourceFilesFromUris(uris) },
+                    onResetUploadState = { viewModel.resetUploadState() },
+                    onNavigateToProjects = { navigateTo(ROUTE_PROJECTS) },
+                    onOpenProjectInEditor = { id ->
+                      viewModel.openProject(id)
+                      navigateTo(ROUTE_STUDIO)
+                    },
+                    onAddGsonDependency = { id, withConverter ->
+                      viewModel.addGsonDependencyToProject(id, includeRetrofitConverter = withConverter)
+                    },
+                    onImportJsonUriToProject = { id, uri, inAssets ->
+                      viewModel.importJsonUriToProject(id, uri, placeInAssets = inAssets)
+                    },
+                    onCreateJsonFileInProject = { id, fileName, jsonBody, inAssets ->
+                      viewModel.addJsonFileToProject(id, fileName, jsonBody, placeInAssets = inAssets)
+                    },
                   )
                 }
 
@@ -545,7 +600,7 @@ fun NebulaIdeApp(viewModel: NebulaIdeViewModel) {
                 modifier = Modifier.size(84.dp).clip(RoundedCornerShape(22.dp)),
               )
               Text(
-                "NEBULA IDE 2.0",
+                "NEBULA IDE 3.0",
                 style = MaterialTheme.typography.headlineLarge,
                 fontWeight = FontWeight.Bold,
                 color = glass.primaryNeon,

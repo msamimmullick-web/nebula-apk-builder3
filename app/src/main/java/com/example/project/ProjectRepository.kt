@@ -1,6 +1,7 @@
 package com.example.project
 
 import android.content.Context
+import android.net.Uri
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,6 +18,16 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 class ProjectRepository(private val context: Context) {
+
+  data class UploadProgressUpdate(
+    val progress: Float,
+    val processedFiles: Int,
+    val totalFiles: Int,
+    val processedBytes: Long,
+    val totalBytes: Long,
+    val currentFileName: String,
+    val stageLabel: String,
+  )
 
   data class ProjectSyncResult(
     val project: AndroidProject,
@@ -373,93 +384,360 @@ class ProjectRepository(private val context: Context) {
     }
   }
 
-  suspend fun importProjectFromZip(projectName: String, inputStream: InputStream): Result<AndroidProject> =
+  suspend fun importProjectFromZip(
+    projectName: String,
+    inputStream: InputStream,
+  ): Result<AndroidProject> =
+    importProjectFromZipWithProgress(
+      projectName = projectName,
+      inputStream = inputStream,
+      estimatedTotalBytes = -1L,
+      workspaceTreeUri = null,
+      backfillMissingScaffold = false,
+      onProgress = {},
+    )
+
+  suspend fun importProjectFromZipWithProgress(
+    projectName: String,
+    inputStream: InputStream,
+    estimatedTotalBytes: Long = -1L,
+    workspaceTreeUri: String? = null,
+    backfillMissingScaffold: Boolean = true,
+    onProgress: (UploadProgressUpdate) -> Unit,
+  ): Result<AndroidProject> =
     withContext(Dispatchers.IO) {
       try {
-        val importedFiles = parseZipStream(inputStream)
+        var processedBytes = 0L
+        var extractedCount = 0
+        val importedFiles =
+          parseZipStream(
+            inputStream = inputStream,
+            onEntryProcessed = { path, entryBytes ->
+              extractedCount++
+              processedBytes += entryBytes
+              val estRatio =
+                if (estimatedTotalBytes > 0L) {
+                  (processedBytes.toFloat() / (estimatedTotalBytes * 2f).coerceAtLeast(1f)).coerceIn(0.05f, 0.65f)
+                } else {
+                  (0.08f + (extractedCount.coerceAtMost(40) / 40f) * 0.55f).coerceIn(0.08f, 0.65f)
+                }
+              onProgress(
+                UploadProgressUpdate(
+                  progress = estRatio,
+                  processedFiles = extractedCount,
+                  totalFiles = extractedCount,
+                  processedBytes = processedBytes,
+                  totalBytes = estimatedTotalBytes.coerceAtLeast(processedBytes),
+                  currentFileName = path,
+                  stageLabel = "Reading archive: $path",
+                ),
+              )
+            },
+          )
         if (importedFiles.isEmpty()) {
           return@withContext Result.failure(
-            IllegalArgumentException("No supported Android project files found in archive."),
+            IllegalArgumentException("No supported Android project or source files found in archive."),
           )
         }
-        val normalizedFiles = stripCommonWrapperFolder(importedFiles)
-        val detectedPkg =
-          normalizedFiles
-            .firstOrNull { it.relativePath.endsWith(".java") || it.relativePath.endsWith(".kt") }
-            ?.let { ProjectScaffolder.extractPackageName(it.content) }
-            ?: "com.nebula.imported"
-        val hasKotlin = normalizedFiles.any { it.relativePath.endsWith(".kt") }
-        val hasJava = normalizedFiles.any { it.relativePath.endsWith(".java") }
-        val lang =
-          when {
-            hasKotlin && hasJava -> ProgrammingLanguage.JAVA_AND_KOTLIN
-            hasKotlin -> ProgrammingLanguage.KOTLIN
-            else -> ProgrammingLanguage.JAVA
-          }
-        val mode =
-          if (normalizedFiles.count { it.relativePath.endsWith(".java") || it.relativePath.endsWith(".kt") } <= 1 &&
-            normalizedFiles.none { it.relativePath.contains("res/layout/") }
-          ) {
-            ProjectMode.SINGLE_JAVA
-          } else {
-            ProjectMode.FULL_PROJECT
-          }
-
-        val now = System.currentTimeMillis()
-        val cleanName = projectName.trim().ifBlank { "Imported Project" }
-        val folderName = allocateUniqueFolderName(cleanName)
-        val extDir = File(externalProjectsRootDir, folderName)
-        val project =
-          AndroidProject(
-            id = UUID.randomUUID().toString(),
-            name = cleanName,
-            packageName = detectedPkg,
-            applicationId = detectedPkg,
-            projectLocation = extDir.absolutePath,
-            folderName = folderName,
-            mode = mode,
-            programmingLanguage = lang,
-            createdAt = now,
-            updatedAt = now,
-            files = normalizedFiles.sortedBy { it.relativePath },
-          )
-        saveProjectSync(project)
-        refreshProjectList()
-        Result.success(project)
+        finalizeSmartUploadedProject(
+          fallbackName = projectName,
+          rawFiles = importedFiles,
+          totalBytes = processedBytes,
+          workspaceTreeUri = workspaceTreeUri,
+          backfillMissingScaffold = backfillMissingScaffold,
+          onProgress = onProgress,
+        )
       } catch (e: Exception) {
         Result.failure(e)
       }
     }
 
-  private fun parseZipStream(inputStream: InputStream): List<ProjectFile> {
+  suspend fun importProjectFromSafFolder(
+    treeUri: Uri,
+    folderDisplayName: String,
+    workspaceTreeUri: String? = null,
+    onProgress: (UploadProgressUpdate) -> Unit,
+  ): Result<AndroidProject> =
+    withContext(Dispatchers.IO) {
+      try {
+        onProgress(
+          UploadProgressUpdate(
+            progress = 0.06f,
+            processedFiles = 0,
+            totalFiles = 0,
+            processedBytes = 0L,
+            totalBytes = 0L,
+            currentFileName = folderDisplayName,
+            stageLabel = "Scanning folder: $folderDisplayName",
+          ),
+        )
+        var totalBytes = 0L
+        val scanned =
+          SafStorageSyncHelper.collectAllProjectFilesFromTree(
+            context = context,
+            treeUri = treeUri,
+            isSupportedPath = { SmartProjectImporter.isSupportedImportFile(it) },
+            onFileScanned = { count, bytesSum, rel ->
+              totalBytes = bytesSum
+              val ratio = (0.08f + (count.coerceAtMost(60) / 60f) * 0.57f).coerceIn(0.08f, 0.65f)
+              onProgress(
+                UploadProgressUpdate(
+                  progress = ratio,
+                  processedFiles = count,
+                  totalFiles = count,
+                  processedBytes = bytesSum,
+                  totalBytes = bytesSum,
+                  currentFileName = rel,
+                  stageLabel = "Uploading file ($count): $rel",
+                ),
+              )
+            },
+          )
+        if (scanned.isEmpty()) {
+          return@withContext Result.failure(
+            IllegalArgumentException("No supported Android project or source files found inside selected folder."),
+          )
+        }
+        val rawFiles =
+          scanned.map { item ->
+            rawBytesToProjectFile(item.relativePath, item.bytes)
+          }
+        finalizeSmartUploadedProject(
+          fallbackName = folderDisplayName,
+          rawFiles = rawFiles,
+          totalBytes = totalBytes,
+          workspaceTreeUri = workspaceTreeUri,
+          onProgress = onProgress,
+        )
+      } catch (e: Exception) {
+        Result.failure(e)
+      }
+    }
+
+  suspend fun importProjectFromSourceUris(
+    uris: List<Uri>,
+    workspaceTreeUri: String? = null,
+    onProgress: (UploadProgressUpdate) -> Unit,
+  ): Result<AndroidProject> =
+    withContext(Dispatchers.IO) {
+      try {
+        if (uris.isEmpty()) {
+          return@withContext Result.failure(IllegalArgumentException("No files selected."))
+        }
+        val resolvedItems =
+          uris.mapNotNull { uri ->
+            val name = SafStorageSyncHelper.resolveDisplayNameFromUri(context, uri, "")
+            if (name.isBlank()) null
+            else Triple(uri, name, SafStorageSyncHelper.resolveFileSizeFromUri(context, uri).coerceAtLeast(0L))
+          }
+        val totalEstimatedBytes = resolvedItems.sumOf { it.third }.coerceAtLeast(1L)
+        val rawFiles = mutableListOf<ProjectFile>()
+        var processedBytes = 0L
+
+        resolvedItems.forEachIndexed { idx, (uri, fileName, _) ->
+          val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+          if (bytes != null && bytes.size <= 4 * 1024 * 1024 && SmartProjectImporter.isSupportedImportFile(fileName)) {
+            rawFiles.add(rawBytesToProjectFile(fileName, bytes))
+            processedBytes += bytes.size.toLong()
+          }
+          val fileRatio = (idx + 1).toFloat() / resolvedItems.size.coerceAtLeast(1)
+          onProgress(
+            UploadProgressUpdate(
+              progress = (0.08f + fileRatio * 0.57f).coerceIn(0.08f, 0.65f),
+              processedFiles = idx + 1,
+              totalFiles = resolvedItems.size,
+              processedBytes = processedBytes,
+              totalBytes = totalEstimatedBytes.coerceAtLeast(processedBytes),
+              currentFileName = fileName,
+              stageLabel = "Reading source (${idx + 1}/${resolvedItems.size}): $fileName",
+            ),
+          )
+        }
+
+        if (rawFiles.isEmpty()) {
+          return@withContext Result.failure(
+            IllegalArgumentException("Selected files are not supported Android source/resource formats (.java, .kt, .xml, .json, .gradle)."),
+          )
+        }
+
+        val fallbackTitle =
+          if (rawFiles.size == 1) {
+            rawFiles.first().fileName.substringBeforeLast('.')
+          } else {
+            rawFiles.firstOrNull { it.fileName.startsWith("MainActivity.") }
+              ?.fileName?.substringBeforeLast('.')
+              ?: "UploadedSourceApp"
+          }
+
+        finalizeSmartUploadedProject(
+          fallbackName = fallbackTitle,
+          rawFiles = rawFiles,
+          totalBytes = processedBytes,
+          workspaceTreeUri = workspaceTreeUri,
+          onProgress = onProgress,
+        )
+      } catch (e: Exception) {
+        Result.failure(e)
+      }
+    }
+
+  private suspend fun finalizeSmartUploadedProject(
+    fallbackName: String,
+    rawFiles: List<ProjectFile>,
+    totalBytes: Long,
+    workspaceTreeUri: String?,
+    backfillMissingScaffold: Boolean = true,
+    onProgress: (UploadProgressUpdate) -> Unit,
+  ): Result<AndroidProject> {
+    onProgress(
+      UploadProgressUpdate(
+        progress = 0.72f,
+        processedFiles = rawFiles.size,
+        totalFiles = rawFiles.size,
+        processedBytes = totalBytes,
+        totalBytes = totalBytes,
+        currentFileName = fallbackName,
+        stageLabel = "Analyzing code, package, SDK & Android structure...",
+      ),
+    )
+
+    val project =
+      if (backfillMissingScaffold) {
+        SmartProjectImporter.buildSmartProject(
+          fallbackName = fallbackName,
+          rawFiles = rawFiles,
+          externalProjectsRootDir = externalProjectsRootDir,
+          allocateFolderName = { name -> allocateUniqueFolderName(name) },
+        )
+      } else {
+        val normalized = SmartProjectImporter.stripCommonWrapperFolder(rawFiles)
+        val meta = SmartProjectImporter.detectProjectMetadata(normalized, fallbackName)
+        val now = System.currentTimeMillis()
+        val folderName = allocateUniqueFolderName(fallbackName)
+        val extDir = File(externalProjectsRootDir, folderName)
+        AndroidProject(
+          id = UUID.randomUUID().toString(),
+          name = fallbackName.trim().ifBlank { meta.appName },
+          packageName = meta.packageName,
+          applicationId = meta.applicationId,
+          projectLocation = extDir.absolutePath,
+          folderName = folderName,
+          mode = meta.mode,
+          programmingLanguage = meta.language,
+          minSdk = meta.minSdk,
+          compileSdk = meta.compileSdk,
+          targetSdk = meta.targetSdk,
+          createdAt = now,
+          updatedAt = now,
+          files = normalized.sortedBy { it.relativePath },
+        )
+      }
+
+    onProgress(
+      UploadProgressUpdate(
+        progress = 0.86f,
+        processedFiles = project.files.size,
+        totalFiles = project.files.size,
+        processedBytes = totalBytes,
+        totalBytes = totalBytes,
+        currentFileName = project.name,
+        stageLabel = "Saving ${project.files.size} project files to workspace...",
+      ),
+    )
+
+    saveProjectSync(project, workspaceTreeUri = workspaceTreeUri)
+    refreshProjectList()
+
+    onProgress(
+      UploadProgressUpdate(
+        progress = 1f,
+        processedFiles = project.files.size,
+        totalFiles = project.files.size,
+        processedBytes = totalBytes,
+        totalBytes = totalBytes,
+        currentFileName = project.name,
+        stageLabel = "Completed: ${project.name} added to Projects",
+      ),
+    )
+    return Result.success(project)
+  }
+
+  suspend fun addGsonDependencyToProject(
+    projectId: String,
+    includeRetrofitConverter: Boolean = false,
+    workspaceTreeUri: String? = null,
+  ): Result<Pair<AndroidProject, Boolean>> =
+    withContext(Dispatchers.IO) {
+      val project = openProject(projectId, workspaceTreeUri = workspaceTreeUri)
+        ?: return@withContext Result.failure(IllegalArgumentException("Project not found."))
+      val (updated, added) = SmartProjectImporter.injectGsonDependency(project, includeRetrofitConverter)
+      if (added) {
+        saveProjectSync(updated, workspaceTreeUri = workspaceTreeUri)
+        refreshProjectList()
+      }
+      Result.success(updated to added)
+    }
+
+  suspend fun addJsonFileToProject(
+    projectId: String,
+    fileName: String,
+    jsonContent: String,
+    placeInAssets: Boolean = true,
+    workspaceTreeUri: String? = null,
+  ): Result<AndroidProject> =
+    withContext(Dispatchers.IO) {
+      val project = openProject(projectId, workspaceTreeUri = workspaceTreeUri)
+        ?: return@withContext Result.failure(IllegalArgumentException("Project not found."))
+      val updated = SmartProjectImporter.addOrReplaceJsonFile(project, fileName, jsonContent, placeInAssets)
+      saveProjectSync(updated, workspaceTreeUri = workspaceTreeUri)
+      refreshProjectList()
+      Result.success(updated)
+    }
+
+  private fun rawBytesToProjectFile(
+    relativePath: String,
+    bytes: ByteArray,
+  ): ProjectFile {
+    val lang = FileLanguage.fromPath(relativePath)
+    return if (lang.isBinaryDefault) {
+      ProjectFile(
+        relativePath = relativePath,
+        content = "[Binary Asset: ${bytes.size} bytes]",
+        isAutoManaged = false,
+        isBinary = true,
+        base64Content = Base64.encodeToString(bytes, Base64.NO_WRAP),
+      )
+    } else {
+      ProjectFile(
+        relativePath = relativePath,
+        content = bytes.toString(Charsets.UTF_8),
+        isAutoManaged = false,
+      )
+    }
+  }
+
+  private fun parseZipStream(
+    inputStream: InputStream,
+    onEntryProcessed: (String, Long) -> Unit = { _, _ -> },
+  ): List<ProjectFile> {
     val importedFiles = mutableListOf<ProjectFile>()
     ZipInputStream(inputStream.buffered()).use { zis ->
       var entry = zis.nextEntry
       while (entry != null) {
         if (!entry.isDirectory) {
           val rawName = entry.name.replace('\\', '/').trimStart('/')
-          if (rawName.isNotBlank() && !rawName.contains("..") && !rawName.contains('\u0000')) {
-            val lang = FileLanguage.fromPath(rawName)
-            if (isSupportedImportFile(rawName)) {
+          val inGenerated =
+            rawName.startsWith("build/") ||
+              rawName.contains("/build/") ||
+              rawName.startsWith(".gradle/") ||
+              rawName.startsWith(".git/") ||
+              rawName.startsWith("__MACOSX/")
+          if (rawName.isNotBlank() && !inGenerated && !rawName.contains("..") && !rawName.contains('\u0000')) {
+            if (SmartProjectImporter.isSupportedImportFile(rawName)) {
               val bytes = zis.readBytes()
               if (bytes.size <= 4 * 1024 * 1024) {
-                if (lang.isBinaryDefault) {
-                  importedFiles.add(
-                    ProjectFile(
-                      relativePath = rawName,
-                      content = "[Binary Asset: ${bytes.size} bytes]",
-                      isBinary = true,
-                      base64Content = Base64.encodeToString(bytes, Base64.NO_WRAP),
-                    ),
-                  )
-                } else {
-                  importedFiles.add(
-                    ProjectFile(
-                      relativePath = rawName,
-                      content = bytes.toString(Charsets.UTF_8),
-                    ),
-                  )
-                }
+                importedFiles.add(rawBytesToProjectFile(rawName, bytes))
+                onEntryProcessed(rawName, bytes.size.toLong())
               }
             }
           }
@@ -737,38 +1015,8 @@ class ProjectRepository(private val context: Context) {
     return dir.takeIf { it.canonicalPath.startsWith(projectsRootDir.canonicalPath + File.separator) }
   }
 
-  private fun stripCommonWrapperFolder(files: List<ProjectFile>): List<ProjectFile> {
-    val firstSegs = files.mapNotNull { it.relativePath.substringBefore('/', "").takeIf { s -> s.isNotEmpty() } }.distinct()
-    val allHaveSlash = files.all { it.relativePath.contains('/') }
-    return if (allHaveSlash && firstSegs.size == 1 && firstSegs.first() !in setOf("app", "gradle")) {
-      val prefix = firstSegs.first() + "/"
-      files.map { it.copy(relativePath = it.relativePath.removePrefix(prefix)) }
-    } else {
-      files
-    }
-  }
-
-  private fun isSupportedImportFile(path: String): Boolean {
-    val lower = path.lowercase()
-    return lower.endsWith(".java") ||
-      lower.endsWith(".kt") ||
-      lower.endsWith(".kts") ||
-      lower.endsWith(".xml") ||
-      lower.endsWith(".gradle") ||
-      lower.endsWith(".properties") ||
-      lower.endsWith(".json") ||
-      lower.endsWith(".yml") ||
-      lower.endsWith(".yaml") ||
-      lower.endsWith(".pro") ||
-      lower.endsWith(".md") ||
-      lower.endsWith(".txt") ||
-      lower.endsWith(".png") ||
-      lower.endsWith(".jpg") ||
-      lower.endsWith(".jpeg") ||
-      lower.endsWith(".webp") ||
-      lower.endsWith(".ttf") ||
-      lower.endsWith(".otf")
-  }
+  private fun isSupportedImportFile(path: String): Boolean =
+    SmartProjectImporter.isSupportedImportFile(path)
 
   private fun sanitizePackageName(pkg: String): String {
     val cleaned =

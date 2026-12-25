@@ -95,6 +95,8 @@ fun ProjectInspectorDialog(
   onUpdateProjectSdks: (Int, Int, Int) -> Unit = { _, _, _ -> },
   onSyncStorage: () -> Unit = {},
   onPickWorkspaceFolder: () -> Unit = {},
+  onAddGsonDependency: () -> Unit = {},
+  onImportJsonUri: (Uri) -> Unit = {},
 ) {
   val glass = LocalNebulaGlass.current
   val context = LocalContext.current
@@ -131,6 +133,10 @@ fun ProjectInspectorDialog(
           }
         }
       }
+    }
+  val jsonImportPicker =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+      uri?.let { onImportJsonUri(it) }
     }
 
   val tabTitles = listOf("Health & Lint", "SDK & Folder", "Search & Symbols", "Deps & Perms", "Snippets", "App Icon")
@@ -440,6 +446,29 @@ fun ProjectInspectorDialog(
           3 -> {
             // Gradle Dependency Inspector & Manifest Permissions Inspector
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+              item {
+                Row(
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Button(
+                    onClick = onAddGsonDependency,
+                    enabled = project != null,
+                    modifier = Modifier.weight(1f).testTag("inspector_add_gson_button"),
+                  ) {
+                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add Gson", maxLines = 1)
+                  }
+                  OutlinedButton(
+                    onClick = { jsonImportPicker.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                    enabled = project != null,
+                    modifier = Modifier.weight(1f).testTag("inspector_import_json_button"),
+                  ) {
+                    Text("+ Import .json", maxLines = 1)
+                  }
+                }
+              }
               item {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                   Icon(Icons.Filled.Extension, contentDescription = null, tint = glass.secondaryNeon, modifier = Modifier.size(16.dp))

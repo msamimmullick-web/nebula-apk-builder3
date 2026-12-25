@@ -198,7 +198,65 @@ object ProjectScaffolder {
         merged[cleanRel] = custom.copy(relativePath = cleanRel, isAutoManaged = false)
       }
     }
-    return merged.values.sortedBy { it.relativePath }
+    var resultFiles = merged.values.sortedBy { it.relativePath }
+    if (config.includeInternetPermission || config.allowCleartextTraffic) {
+      resultFiles =
+        applyManifestNetworkOptions(
+          files = resultFiles,
+          includeInternet = config.includeInternetPermission,
+          allowCleartext = config.allowCleartextTraffic,
+        )
+    }
+    return resultFiles
+  }
+
+  fun applyManifestNetworkOptions(
+    files: List<ProjectFile>,
+    includeInternet: Boolean,
+    allowCleartext: Boolean,
+  ): List<ProjectFile> {
+    val manifest = files.firstOrNull { it.relativePath == "app/src/main/AndroidManifest.xml" } ?: return files
+    var updatedXml = manifest.content
+    if (includeInternet) {
+      val hasInternet = updatedXml.contains("android.permission.INTERNET")
+      val hasNetState = updatedXml.contains("android.permission.ACCESS_NETWORK_STATE")
+      if (!hasInternet || !hasNetState) {
+        val additions =
+          buildString {
+            if (!hasInternet) {
+              append("    <uses-permission android:name=\"android.permission.INTERNET\" />\n")
+            }
+            if (!hasNetState) {
+              append("    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n")
+            }
+          }
+        val manifestTagMatch = Regex("""<manifest\b[^>]*>""").find(updatedXml)
+        if (manifestTagMatch != null) {
+          val pos = manifestTagMatch.range.last + 1
+          updatedXml =
+            buildString {
+              append(updatedXml, 0, pos)
+              append('\n')
+              append(additions)
+              append(updatedXml, pos, updatedXml.length)
+            }
+        }
+      }
+    }
+    if (allowCleartext && !updatedXml.contains("android:usesCleartextTraffic")) {
+      val appTagMatch = Regex("""<application\b""").find(updatedXml)
+      if (appTagMatch != null) {
+        val pos = appTagMatch.range.last + 1
+        updatedXml =
+          buildString {
+            append(updatedXml, 0, pos)
+            append("\n        android:usesCleartextTraffic=\"true\"")
+            append(updatedXml, pos, updatedXml.length)
+          }
+      }
+    }
+    if (updatedXml == manifest.content) return files
+    return files.map { f -> if (f.relativePath == manifest.relativePath) f.copy(content = updatedXml) else f }
   }
 
   /**
@@ -1055,9 +1113,19 @@ object ProjectScaffolder {
     """.trimIndent()
 
   private fun generateManifestXml(config: ProjectCreationConfig): String {
+    val needsInternet =
+      config.includeInternetPermission ||
+        config.template == ProjectTemplate.WEBVIEW_APP ||
+        config.template == ProjectTemplate.API_CLIENT
     val internetPerm =
-      if (config.template == ProjectTemplate.WEBVIEW_APP || config.template == ProjectTemplate.API_CLIENT) {
+      if (needsInternet) {
         "\n    <uses-permission android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />\n"
+      } else {
+        ""
+      }
+    val cleartextAttr =
+      if (config.allowCleartextTraffic) {
+        "\n        android:usesCleartextTraffic=\"true\""
       } else {
         ""
       }
@@ -1065,7 +1133,7 @@ object ProjectScaffolder {
     <?xml version="1.0" encoding="utf-8"?>
     <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     $internetPerm
-        <application
+        <application$cleartextAttr
             android:allowBackup="true"
             android:icon="@mipmap/ic_launcher"
             android:label="@string/app_name"

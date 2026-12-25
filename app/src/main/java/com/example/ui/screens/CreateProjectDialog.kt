@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
@@ -139,6 +140,8 @@ fun CreateProjectDialog(
   var versionName by remember { mutableStateOf("1.0.0") }
   var versionCodeText by remember { mutableStateOf("1") }
   var description by remember { mutableStateOf("Android application crafted in Nebula IDE 2.0") }
+  var includeInternetPermission by remember { mutableStateOf(true) }
+  var allowCleartextTraffic by remember { mutableStateOf(false) }
   var showToolchainSection by remember { mutableStateOf(false) }
 
   LaunchedEffect(aiProjectDraftState.blueprint) {
@@ -430,7 +433,12 @@ fun CreateProjectDialog(
           ProjectTemplate.entries.forEach { tpl ->
             FilterChip(
               selected = template == tpl,
-              onClick = { template = tpl },
+              onClick = {
+                template = tpl
+                if (tpl == ProjectTemplate.WEBVIEW_APP || tpl == ProjectTemplate.API_CLIENT) {
+                  includeInternetPermission = true
+                }
+              },
               label = { Text(tpl.label) },
               modifier = Modifier.testTag("template_chip_${tpl.name}"),
             )
@@ -441,6 +449,74 @@ fun CreateProjectDialog(
           style = MaterialTheme.typography.labelSmall,
           color = glass.textMuted,
         )
+
+        // Internet & Network Permissions Section
+        Surface(
+          color = glass.cardBg.copy(alpha = 0.7f),
+          shape = RoundedCornerShape(12.dp),
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .border(
+                1.dp,
+                if (includeInternetPermission) glass.primaryNeon.copy(alpha = 0.35f)
+                else glass.textMuted.copy(alpha = 0.2f),
+                RoundedCornerShape(12.dp),
+              ),
+        ) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                Icons.Filled.Language,
+                contentDescription = null,
+                tint = if (includeInternetPermission) glass.primaryNeon else glass.textMuted,
+                modifier = Modifier.size(16.dp),
+              )
+              Text("Internet & Network Permissions", style = MaterialTheme.typography.titleMedium, color = glass.textPrimary)
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("Include Internet Permission", style = MaterialTheme.typography.bodyMedium, color = glass.textPrimary)
+                Text(
+                  "Adds INTERNET & ACCESS_NETWORK_STATE to AndroidManifest.xml (auto-added for WebView/HTTP).",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = glass.textMuted,
+                )
+              }
+              Switch(
+                checked = includeInternetPermission,
+                onCheckedChange = { includeInternetPermission = it },
+                modifier = Modifier.testTag("create_project_internet_perm_switch"),
+              )
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("Allow HTTP (Cleartext) URLs", style = MaterialTheme.typography.bodyMedium, color = glass.textPrimary)
+                Text(
+                  "Enables http:// endpoints & local servers in WebView/API requests.",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = glass.textMuted,
+                )
+              }
+              Switch(
+                checked = allowCleartextTraffic,
+                onCheckedChange = { allowCleartextTraffic = it },
+                modifier = Modifier.testTag("create_project_cleartext_switch"),
+              )
+            }
+          }
+        }
 
         // Android SDK Selection Section
         Surface(
@@ -867,6 +943,8 @@ fun CreateProjectDialog(
               versionName = versionName.ifBlank { "1.0.0" },
               versionCode = versionCodeText.toIntOrNull()?.coerceAtLeast(1) ?: 1,
               description = description,
+              includeInternetPermission = includeInternetPermission,
+              allowCleartextTraffic = allowCleartextTraffic,
               initialFiles = aiGeneratedFiles,
             ),
             generatedIcon,

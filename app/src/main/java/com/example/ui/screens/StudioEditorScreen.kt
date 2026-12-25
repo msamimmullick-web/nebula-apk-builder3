@@ -144,6 +144,8 @@ fun StudioEditorScreen(
   onSyncStorage: () -> Unit = {},
   onUpdateProjectSdks: (Int, Int, Int) -> Unit = { _, _, _ -> },
   onPickWorkspaceFolder: () -> Unit = {},
+  onAddGsonDependency: () -> Unit = {},
+  onImportJsonUri: (android.net.Uri) -> Unit = {},
 ) {
   val glass = LocalNebulaGlass.current
   val context = LocalContext.current
@@ -684,6 +686,8 @@ fun StudioEditorScreen(
       onUpdateProjectSdks = onUpdateProjectSdks,
       onSyncStorage = onSyncStorage,
       onPickWorkspaceFolder = onPickWorkspaceFolder,
+      onAddGsonDependency = onAddGsonDependency,
+      onImportJsonUri = onImportJsonUri,
       onDismiss = { showInspectorDialog = false },
     )
   }

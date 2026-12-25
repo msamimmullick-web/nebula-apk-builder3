@@ -109,7 +109,7 @@ fun DashboardScreen(
           ) {
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                "Nebula IDE 2.0",
+                "Nebula IDE 3.0",
                 style = MaterialTheme.typography.headlineLarge,
                 color = glass.textPrimary,
               )
